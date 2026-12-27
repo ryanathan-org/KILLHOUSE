@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Physics } from '../core/Physics';
+import { Breakables } from './Breakables';
 import {
   getCinderBlockTextures,
   getConcreteTextures,
@@ -29,6 +30,8 @@ interface LampState {
   f: number;
   /** Visibility zone bits this fixture belongs to. */
   zoneMask: number;
+  /** Shot out. */
+  broken: boolean;
 }
 
 interface Mats {
@@ -118,6 +121,7 @@ const DEEP_DOORWAYS: Array<[number, number]> = [
 // their emissive bulb + glow sprite. Keeps the per-pixel light loop short.
 const LAMP_LIGHT_POOL = 6;
 const AMMO_CRATE_RADIUS = 1.5;
+const FIXTURE_MATERIAL = new THREE.MeshBasicMaterial();
 
 // ---------------------------------------------------------------------------
 // Visibility zones. The map is split into 9 core rooms, the deep range hall
@@ -585,6 +589,10 @@ export class KillhouseMap {
   /** Resupply ammo crate positions (world XZ). */
   readonly ammoCrates: Array<{ x: number; z: number }> = [];
 
+  readonly breakables: Breakables;
+  /** Built after batching, so their hit shapes stay out of the merged meshes. */
+  private readonly fixtures: (() => void)[] = [];
+
   private readonly physics: Physics;
   private readonly mats: Mats;
   private readonly glowTex: THREE.CanvasTexture;
@@ -964,6 +972,8 @@ export class KillhouseMap {
       paper,
       grilleDark,
     };
+    this.breakables = new Breakables(this.mats.woodDark);
+    this.group.add(this.breakables.planks);
     this.glowTex = toColorSpace(
       (() => {
         const c = document.createElement('canvas');
@@ -1100,12 +1110,12 @@ export class KillhouseMap {
     return mesh;
   }
 
-  private addRotatedCollider(x: number, z: number, w: number, d: number, yaw: number, minY: number, maxY: number): void {
+  private addRotatedCollider(x: number, z: number, w: number, d: number, yaw: number, minY: number, maxY: number): THREE.Box3 {
     const c = Math.abs(Math.cos(yaw));
     const s = Math.abs(Math.sin(yaw));
     const hx = (w * c + d * s) / 2;
     const hz = (w * s + d * c) / 2;
-    this.physics.addBox(x - hx, x + hx, minY, maxY, z - hz, z + hz);
+    return this.physics.addBox(x - hx, x + hx, minY, maxY, z - hz, z + hz);
   }
 
   private hash(a: number, b: number): number {
@@ -1476,7 +1486,8 @@ export class KillhouseMap {
     const brace = this.decoBox(root, Math.hypot(w - 0.2, h - 0.2) + 0.04, 0.07, 0.03, 0, h / 2, d / 2 + 0.027, m.woodDark, 0.7);
     brace.rotation.z = painted ? angle : -angle;
     this.decoBox(root, 0.16, 0.075, 0.012, w / 2 - 0.18, h * 0.64, d / 2 + 0.047, m.hazard, 0.35);
-    this.addRotatedCollider(x, z, w, d, yaw, baseY, baseY + h);
+    const solid = this.addRotatedCollider(x, z, w, d, yaw, baseY, baseY + h);
+    root.userData.breakable = this.breakables.add('crate', solid.clone(), solid);
   }
 
   private addBarricade(x: number, z: number, yaw: number, width = 1.8, height = 1.04): void {
@@ -1502,7 +1513,8 @@ export class KillhouseMap {
       }
     }
     this.decoBox(root, width * 0.84, 0.075, 0.012, 0, lift + 0.16, th / 2 + 0.008, m.hazard, 0.45);
-    this.addRotatedCollider(x, z, width + 0.04, 0.42, yaw, 0, lift + height);
+    const solid = this.addRotatedCollider(x, z, width + 0.04, 0.42, yaw, 0, lift + height);
+    root.userData.breakable = this.breakables.add('barricade', solid.clone(), solid);
   }
 
   private addTireStack(x: number, z: number, count: number, seed: number): void {
@@ -1545,7 +1557,8 @@ export class KillhouseMap {
       lid.position.y = ly;
       root.add(lid);
     }
-    this.physics.addBox(x - 0.27, x + 0.27, 0, 0.9, z - 0.27, z + 0.27);
+    const solid = this.physics.addBox(x - 0.27, x + 0.27, 0, 0.9, z - 0.27, z + 0.27);
+    root.userData.breakable = this.breakables.add(color === 'red' ? 'fuelDrum' : 'drum', solid.clone(), solid);
   }
 
   private addColumn(x: number, z: number): void {
@@ -1818,7 +1831,14 @@ export class KillhouseMap {
       phase: seed * 3.1,
       f: 1,
       zoneMask,
+      broken: false,
     });
+    const lamp = this.lamps[this.lamps.length - 1];
+    this.fixtures.push(() => this.addFixture('lamp', root, new THREE.CylinderGeometry(0.1, 0.32, 0.4, 12), new THREE.Vector3(0, -0.68, 0), (broken) => {
+      lamp.broken = broken;
+      glow.visible = !broken;
+      this.poolTimer = 0;
+    }));
   }
 
   private buildLamps(): void {
@@ -1897,6 +1917,24 @@ export class KillhouseMap {
     // plane and additive glow sprite ride on this root.
     const doorBox = new THREE.Box3(new THREE.Vector3(x - 1.3, 0, zWall - 0.35), new THREE.Vector3(x + 1.3, 2.9, zWall + 0.35));
     this.trackZoneObject(root, this.zoneMaskForBounds(doorBox));
+    this.fixtures.push(() => this.addFixture('exit', root, new THREE.BoxGeometry(1.15, 0.36, 0.06), new THREE.Vector3(0, 2.72, 0.03), (broken) => {
+      signMat.color.setScalar(broken ? 0.06 : 2);
+      glow.visible = !broken;
+    }));
+  }
+
+  /** An invisible target for bullets over a light that goes dark when shot. */
+  private addFixture(kind: 'lamp' | 'exit', root: THREE.Object3D, shape: THREE.BufferGeometry, at: THREE.Vector3, onChange: (broken: boolean) => void): void {
+    const proxy = new THREE.Mesh(shape, FIXTURE_MATERIAL);
+    proxy.position.copy(at);
+    proxy.visible = false;
+    proxy.userData.surface = 'metal';
+    root.add(proxy);
+    root.updateMatrixWorld(true);
+    const id = this.breakables.add(kind, new THREE.Box3().setFromObject(proxy));
+    Object.assign(this.breakables.props[id], { proxy, onChange });
+    proxy.userData.breakable = id;
+    this.solids.push(proxy);
   }
 
   private buildExitDoors(): void {
@@ -1923,9 +1961,10 @@ export class KillhouseMap {
     mesh.position.set(x, y, z);
     mesh.rotation.y = yaw;
     this.group.add(mesh);
+    this.addSolid(mesh, 'metal', false);
     const half = Math.max(w, h) * 0.55;
     const signBox = new THREE.Box3(new THREE.Vector3(x - half, y - h / 2, z - half), new THREE.Vector3(x + half, y + h / 2, z + half));
-    this.trackZoneObject(mesh, this.zoneMaskForBounds(signBox));
+    mesh.userData.breakable = this.breakables.add('sign', signBox);
   }
 
   private buildSignage(): void {
@@ -2324,7 +2363,7 @@ export class KillhouseMap {
       this.addCrate(x - 0.27, z + 0.27, cw, ch, cd, yaw + 0.07, 0.08, false);
       this.addCrate(x + 0.27, z + 0.27, cw, ch, cd, yaw - 0.03, 0.08, true);
       this.addCrate(x - 0.02, z + 0.02, cw * 0.92, ch * 0.9, cd * 0.92, yaw + 0.18, 0.08 + ch, true);
-      topY = 0.08 + ch * 1.9;
+      // The crates block the way themselves; once shot away only the deck is left.
     }
     this.addRotatedCollider(x, z, 1.08, 1.08, yaw, 0, topY);
   }
@@ -2995,7 +3034,7 @@ export class KillhouseMap {
     const decoBuckets = new Map<string, Bucket>();
     this.group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh || solidSet.has(mesh)) return;
+      if (!mesh.isMesh || solidSet.has(mesh) || mesh === this.breakables.planks) return;
       let p: THREE.Object3D | null = mesh;
       while (p) {
         if (lampRoots.has(p)) return;
@@ -3026,10 +3065,16 @@ export class KillhouseMap {
     for (const b of decoBuckets.values()) {
       if (b.meshes.length < 2) {
         for (const g of b.geos) g.dispose();
+        const id = Breakables.ownerOf(b.meshes[0]);
+        if (id !== undefined) {
+          const own = (b.meshes[0].geometry = b.meshes[0].geometry.clone());
+          this.breakables.claim(id, own, 0, own.getAttribute('position').count);
+        }
         this.trackZoneObject(b.meshes[0], b.mask);
         continue;
       }
       const merged = mergeGeometries(b.geos, false);
+      if (merged) this.claimParts(merged, b.geos, b.meshes);
       for (const g of b.geos) g.dispose();
       if (!merged) {
         for (const old of b.meshes) this.trackZoneObject(old, b.mask);
@@ -3075,6 +3120,7 @@ export class KillhouseMap {
     const mergedSolids: THREE.Mesh[] = [];
     for (const b of solidBuckets.values()) {
       const merged = mergeGeometries(b.geos, false);
+      if (merged) this.claimParts(merged, b.geos, b.meshes);
       for (const g of b.geos) g.dispose();
       if (!merged) {
         for (const old of b.meshes) keptSolids.push(old);
@@ -3095,6 +3141,18 @@ export class KillhouseMap {
       this.trackZoneObject(m, this.zoneMaskForBounds(this.meshWorldBox(m, this.visWorldBox)));
     }
     for (const m of mergedSolids) this.solids.push(m);
+    for (const build of this.fixtures) build();
+  }
+
+  /** Remember which vertices of a merged mesh belong to which breakable prop. */
+  private claimParts(merged: THREE.BufferGeometry, geos: THREE.BufferGeometry[], meshes: THREE.Mesh[]): void {
+    let start = 0;
+    geos.forEach((g, i) => {
+      const count = g.getAttribute('position').count;
+      const id = Breakables.ownerOf(meshes[i]);
+      if (id !== undefined) this.breakables.claim(id, merged, start, count);
+      start += count;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3103,6 +3161,7 @@ export class KillhouseMap {
 
   update(dt: number, elapsed: number, viewPosition?: THREE.Vector3): void {
     const t = elapsed;
+    this.breakables.update(dt);
     if (viewPosition) this.viewPos.copy(viewPosition);
     for (const lamp of this.lamps) {
       let f = 0.94 + 0.06 * Math.sin(t * 1.7 + lamp.seed * 5.1);
@@ -3121,8 +3180,9 @@ export class KillhouseMap {
         }
         if (n < 0.07) f = 1.12;
       }
+      if (lamp.broken) f = 0;
       lamp.f = f;
-      lamp.bulbMat.emissiveIntensity = 0.2 + 1.9 * f;
+      lamp.bulbMat.emissiveIntensity = lamp.broken ? 0 : 0.2 + 1.9 * f;
       lamp.glowMat.opacity = 0.02 + 0.09 * f;
       const gs = 0.95 + f * 0.28;
       lamp.glow.scale.set(gs, gs, 1);
@@ -3141,7 +3201,7 @@ export class KillhouseMap {
       const scores: Array<{ i: number; d: number }> = [];
       for (let i = 0; i < this.lamps.length; i++) {
         const lamp = this.lamps[i];
-        if ((lamp.zoneMask & this.visibleZoneMask) === 0) continue;
+        if (lamp.broken || (lamp.zoneMask & this.visibleZoneMask) === 0) continue;
         scores.push({
           i,
           d:

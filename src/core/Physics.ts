@@ -35,10 +35,10 @@ export class Physics {
     this.colliders.push(box.clone());
   }
 
-  addBox(minX: number, maxX: number, minY: number, maxY: number, minZ: number, maxZ: number): void {
-    this.colliders.push(
-      new Box3(new Vector3(Math.min(minX, maxX), Math.min(minY, maxY), Math.min(minZ, maxZ)), new Vector3(Math.max(minX, maxX), Math.max(minY, maxY), Math.max(minZ, maxZ))),
-    );
+  addBox(minX: number, maxX: number, minY: number, maxY: number, minZ: number, maxZ: number): Box3 {
+    const box = new Box3(new Vector3(Math.min(minX, maxX), Math.min(minY, maxY), Math.min(minZ, maxZ)), new Vector3(Math.max(minX, maxX), Math.max(minY, maxY), Math.max(minZ, maxZ)));
+    this.colliders.push(box);
+    return box;
   }
 
   setSpawn(x: number, z: number): void {

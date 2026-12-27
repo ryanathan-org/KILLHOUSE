@@ -450,6 +450,7 @@ async function main(): Promise<void> {
 
   function pressReset(g: GameContext): void {
     g.targets.resetAll();
+    g.map.breakables.reset(g.physics.position);
     g.audio.resetClunk();
     g.audio.resetBeep();
     g.audio.resetMechanism();
@@ -522,11 +523,13 @@ async function main(): Promise<void> {
       targets,
       physics,
       solids: map.solids,
+      breakables: map.breakables,
       environment: pistol.environment,
       onTargetHit: (result) => {
         hud.pushHit(result.label, result.kind, result.knockedNow);
       },
       onReset: () => {
+        map.breakables.reset(physics.position);
         hud.clearFeed();
         hud.flashToast('Targets reset', 'info');
       },

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { Physics } from '../core/Physics';
 import type { ImpactSurface, SoundSynth } from '../audio/SoundSynth';
+import type { Breakables, BreakableProp } from '../world/Breakables';
 import type { TargetHitResult, TargetRange } from '../world/Targets';
 import { zoneMaskAt } from '../world/KillhouseMap';
 import { CasingField } from '../fx/Casings';
@@ -68,6 +69,9 @@ export interface BallisticsStats {
   lastTimeOfFlightMs: number;
 }
 
+/** Metres around a fuel drum that its blast breaks or knocks down. */
+const BLAST_RADIUS = 2.6;
+
 export interface BallisticsOptions {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
@@ -75,6 +79,7 @@ export interface BallisticsOptions {
   targets: TargetRange;
   physics: Physics;
   solids: THREE.Object3D[];
+  breakables: Breakables;
   environment?: THREE.Texture | null;
   onTargetHit?: (result: TargetHitResult, label: string) => void;
   onReset?: () => void;
@@ -84,6 +89,7 @@ export interface BallisticsOptions {
 
 interface ResolvedHit extends ProbeHit {
   surface: ImpactSurface | null;
+  faceIndex: number;
 }
 
 interface Projectile {
@@ -608,6 +614,7 @@ export class Ballistics {
         targetId,
         isReset,
         surface,
+        faceIndex: hit.faceIndex ?? -1,
       };
     }
     return null;
@@ -919,6 +926,15 @@ export class Ballistics {
     }
 
     const worldSurface: ImpactSurface = hit.surface ?? 'concrete';
+    const prop = this.options.breakables.hit(hit.object, hit.faceIndex, 1);
+    if (prop?.broken) {
+      this.breakEffects(prop, point, normal, distance);
+      this.options.onWorldHit?.(worldSurface);
+      this.worldHits += 1;
+      this.finishImpact({ surface: worldSurface, distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: null });
+      return;
+    }
+    if (prop?.kind === 'drum' || prop?.kind === 'fuelDrum') this.audio.drumDent(distance);
     this.audio.impact(worldSurface, distance);
     this.addDecal(point, normal, worldSurface);
 
@@ -954,6 +970,56 @@ export class Ballistics {
       timeOfFlightMs: timeOfFlight * 1000,
       targetId: null,
     });
+  }
+
+  /** Show and sound a prop breaking, and take along what it held up or blew up. */
+  breakEffects(prop: BreakableProp, point: THREE.Vector3, normal: THREE.Vector3, distance: number): void {
+    const { breakables, targets } = this.options;
+    // Its bullet holes go with it.
+    const reach = prop.box.clone().expandByScalar(0.06);
+    for (let i = this.decals.length - 1; i >= 0; i--) {
+      if (!reach.containsPoint(this.decals[i].position)) continue;
+      this.decalGroup.remove(this.decals[i]);
+      this.decals.splice(i, 1);
+    }
+    const center = prop.box.getCenter(new THREE.Vector3());
+    if (prop.kind === 'lamp' || prop.kind === 'exit') {
+      this.audio.glassBreak(distance);
+      this.audio.sparkZap(distance);
+      this.spawnSparks(point, normal, 30, 0xffe2a0, 1.3);
+      this.spawnDebris(point, normal, [0xe8f0f2, 0xb9c6c9, 0x55585c], 16, 0.9);
+      this.spawnImpactLight(point, normal, 0xffe0a0, 26, 0.14);
+    } else if (prop.kind === 'fuelDrum') {
+      this.audio.drumBlast(distance);
+      const up = new THREE.Vector3(0, 1, 0);
+      this.spawnSparks(center, up, 60, 0xffa040, 2.6);
+      this.spawnDebris(center, up, [0x8a2a1e, 0x3a3a3c, 0x1c1c1c], 26, 2.2);
+      this.spawnSmoke(center, up, 8, 0x3a3632, 1.6, 1.8);
+      this.spawnImpactLight(center, up, 0xff8a30, 160, 0.4);
+      for (const other of breakables.near(center, BLAST_RADIUS)) this.breakToo(other, up, distance);
+      const at = new THREE.Vector3();
+      for (const t of targets.targets) {
+        t.plateGroup.getWorldPosition(at);
+        if (at.distanceTo(center) > BLAST_RADIUS + 0.8) continue;
+        const push = at.clone().sub(center).setY(0.01).normalize();
+        targets.hit(t.id, at, push.clone().negate(), push, 4);
+      }
+    } else {
+      const wood = prop.kind !== 'sign';
+      if (wood) this.audio.woodBreak(distance);
+      else this.audio.impact('metal', distance);
+      const palette = wood ? [0xc9a577, 0xa9865f, 0x7c5a38, 0x5a3f26] : [0xd5d7da, 0x9fa3a8, 0x56595d];
+      this.spawnDebris(center, normal, palette, 34, 1.3);
+      this.spawnSmoke(center, normal, wood ? 5 : 2, wood ? 0x9a8365 : 0x8e8c86, 0.8, 1.2);
+    }
+    for (const other of breakables.restingOn(prop)) this.breakToo(other, normal, distance);
+  }
+
+  private breakToo(prop: BreakableProp, normal: THREE.Vector3, distance: number): void {
+    if (prop.broken) return;
+    this.options.breakables.break(prop.id);
+    this.options.breakables.onBreak?.(prop);
+    this.breakEffects(prop, prop.box.getCenter(new THREE.Vector3()), normal, distance);
   }
 
   private finishImpact(report: ImpactReport): void {

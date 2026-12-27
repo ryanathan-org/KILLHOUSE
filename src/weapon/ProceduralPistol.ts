@@ -283,24 +283,32 @@ export async function loadPistol(renderer: THREE.WebGLRenderer, onProgress?: (fr
 // so the shoulder stays outside the camera frustum in both hip carry and ADS
 // while the elbow bends naturally toward the bottom of frame.
 const ARM_ROOT_POSITION = new THREE.Vector3(0.0, -1.33, 0.3);
-const ARM_R_NAMES = {
-  shoulder: 'Arm_1R_021',
-  elbow: 'Arm_2R_022',
-  wrist: 'Hand_1R_023',
-} as const;
-const ARM_CHAIN_R = [ARM_R_NAMES.shoulder, ARM_R_NAMES.elbow, ARM_R_NAMES.wrist] as const;
+const ARM_CHAIN_R = ['Arm_1R_021', 'Arm_2R_022', 'Hand_1R_023'] as const;
 const ARM_CHAIN_L = ['Arm_1L_02', 'Arm_2L_03', 'Hand_1L_04'] as const;
-const ARM_ELBOW_POLE_L = new THREE.Vector3(-0.32, -0.5, 0.05);
+// Shoulders belong to the body, so they are fixed to the camera and the arms
+// bend as the gun moves. Behind the lens, where the open sleeve ends stay hidden.
+const SHOULDER_R = new THREE.Vector3(0.2, -0.16, 0.26);
+const SHOULDER_L = new THREE.Vector3(-0.2, -0.18, 0.2);
+// Which way each elbow hangs, camera frame.
+const ELBOW_R = new THREE.Vector3(0.45, -1, 0.1);
+const ELBOW_L = new THREE.Vector3(-0.6, -1, 0.1);
+/** Closest the wrist may come to the shoulder: about a right angle at the elbow. */
+const MIN_REACH = 0.42;
+/** The upper arm is mostly out of frame, so it may stretch this much to reach. */
+const MAX_STRETCH = 1.5;
 // Support hand wraps: where the fingers point and where the palm faces (gun
 // frame, -Z forward), then curl per joint in radians.
 const SUPPORT_GRIP = {
   under: { fwd: new THREE.Vector3(0.62, 0.12, -0.78), palm: new THREE.Vector3(0.35, 0.93, 0), curl: [0.55, 0.75, 0.45], thumb: new THREE.Vector3(0.1, 0.25, -1) },
   vertical: { fwd: new THREE.Vector3(0.1, 0.05, -1), palm: new THREE.Vector3(1, 0, -0.1), curl: [1.0, 1.25, 0.8], thumb: new THREE.Vector3(0.75, 0.1, -0.6) },
+  // Pistol: palm on the open grip panel, fingers wrapped over the strong hand's.
+  cup: { fwd: new THREE.Vector3(0.12, -0.3, -0.94), palm: new THREE.Vector3(0.98, 0.05, 0.12), curl: [1.2, 1.15, 0.4], thumb: new THREE.Vector3(0.12, 0.1, -1) },
   // Reload holds: round a magazine, palm flat on the receiver.
   mag: { fwd: new THREE.Vector3(0.35, 0.3, -0.85), palm: new THREE.Vector3(0.95, 0.25, 0.2), curl: [0.75, 1.0, 0.6], thumb: new THREE.Vector3(0.3, 0.75, -0.5) },
   slap: { fwd: new THREE.Vector3(0.05, 0.75, -0.65), palm: new THREE.Vector3(1, -0.1, 0.05), curl: [0.12, 0.22, 0.18], thumb: new THREE.Vector3(0.1, 0.95, 0.2) },
 } as const;
-export type SupportGrip = keyof typeof SUPPORT_GRIP;
+/** `last` is wherever the hand was when keepPose() was called. */
+export type SupportGrip = keyof typeof SUPPORT_GRIP | 'last';
 interface GripPose {
   quat: THREE.Quaternion;
   fwd: THREE.Vector3;
@@ -311,14 +319,10 @@ interface GripPose {
 // Strong-hand grip wrist target in gun space: the hand follows the gun through
 // sway, ADS, recoil and the reload drop.
 const ARM_GRIP_WRIST_R = new THREE.Vector3(0.012, -0.026, 0.09);
-// The strong shoulder is moved back from the rig's own spot, which is too close
-// to the grip and folds the wrist: the forearm has to run back behind the gun.
-const ARM_SHOULDER_R = new THREE.Vector3(0.11, -0.17, 0.64);
-// Elbow pole point in gun space: the elbow hangs down-right behind the grip.
-const ARM_ELBOW_POLE_R = new THREE.Vector3(0.1, -0.35, 0.33);
 // Strong palm orientation rolled -0.40 rad onto the right grip panel so the
 // knuckles line up with the grip and the index finger lines up with the trigger.
 const ARM_HAND_QUAT_R = new THREE.Quaternion(0.01748, 0.71092, -0.66287, 0.23429).normalize();
+const ARM_HAND_FWD_R = new THREE.Vector3(0.29, 0.08, -0.95);
 
 type FingerCurl = readonly [number, number, number];
 
@@ -342,65 +346,80 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
-/** Side of the body a rig joint belongs to ('L', 'R' or null for root/end bones). */
-function armBoneSide(name: string): 'L' | 'R' | null {
-  const match = /^(?:(?:Arm|Hand)_\d|Finger_\d_\d)([LR])_\d+$/.exec(name);
-  return match ? (match[1] as 'L' | 'R') : null;
-}
-
-function skinComponent(attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, vertex: number, component: number): number {
-  switch (component) {
-    case 0:
-      return attr.getX(vertex);
-    case 1:
-      return attr.getY(vertex);
-    case 2:
-      return attr.getZ(vertex);
-    default:
-      return attr.getW(vertex);
-  }
-}
-
 /**
- * Both supplied skinned meshes ("Arm" and "Hand") contain a complete left and
- * right limb with zero shared vertices or triangles. Build an index that keeps
- * only triangles whose three vertices are skinned predominantly to right-side
- * bones, so one-handed guns draw a single arm. Returns null if not splittable.
+ * Turn the bare arm mesh into a jacket sleeve: puffed out along its normals,
+ * with folds that gather at the elbow and a snug cuff at the glove.
  */
-function strongArmIndex(mesh: THREE.SkinnedMesh): THREE.BufferAttribute | null {
-  const geometry = mesh.geometry;
-  const index = geometry.getIndex();
-  const skinIndex = geometry.getAttribute('skinIndex');
-  const skinWeight = geometry.getAttribute('skinWeight');
-  const bones = mesh.skeleton?.bones;
-  if (!index || !skinIndex || !skinWeight || !bones) return null;
+function dressSleeve(mesh: THREE.SkinnedMesh): void {
+  const pos = mesh.geometry.getAttribute('position');
+  const nor = mesh.geometry.getAttribute('normal');
+  const joint = (name: string): THREE.Vector3 => {
+    const i = mesh.skeleton.bones.findIndex((b) => b.name === name);
+    return new THREE.Vector3().setFromMatrixPosition(mesh.skeleton.boneInverses[i].clone().invert()).applyMatrix4(mesh.bindMatrixInverse);
+  };
+  const arms = [ARM_CHAIN_R, ARM_CHAIN_L].map((c) => c.map(joint));
+  const unit = arms[0][1].distanceTo(arms[0][2]) / 0.245;
+  const p = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  const q = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    p.fromBufferAttribute(pos, i);
+    n.fromBufferAttribute(nor, i).normalize();
+    const [, elbow, wrist] = p.distanceTo(arms[0][1]) < p.distanceTo(arms[1][1]) ? arms[0] : arms[1];
+    const along = q.copy(p).sub(wrist).dot(n.clone().copy(elbow).sub(wrist).normalize()) / unit;
+    n.fromBufferAttribute(nor, i).normalize();
+    const fromElbow = p.distanceTo(elbow) / unit;
+    const puff = 0.003 + 0.009 * THREE.MathUtils.smoothstep(along, 0.02, 0.11);
+    const gather = 0.0012 + 0.0045 * Math.exp(-((fromElbow / 0.075) ** 2)) + 0.002 * Math.exp(-(((along - 0.05) / 0.03) ** 2));
+    const fold = Math.sin(along * 210 + n.y * 2.2 + n.x * 1.3) + 0.6 * Math.sin(along * 121 - n.y * 1.7 + n.z);
+    p.addScaledVector(n, (puff + gather * fold) * unit);
+    pos.setXYZ(i, p.x, p.y, p.z);
+  }
+  pos.needsUpdate = true;
+  smoothNormals(mesh.geometry);
+}
 
-  const right = new Uint8Array(skinIndex.count);
-  for (let v = 0; v < skinIndex.count; v++) {
-    let best = 0;
-    let bestWeight = -1;
-    for (let k = 0; k < 4; k++) {
-      const w = skinComponent(skinWeight, v, k);
-      if (w > bestWeight) {
-        bestWeight = w;
-        best = k;
-      }
+/** Vertex normals averaged across texture seams. */
+function smoothNormals(geometry: THREE.BufferGeometry): void {
+  geometry.computeVertexNormals();
+  const pos = geometry.getAttribute('position');
+  const nor = geometry.getAttribute('normal');
+  const sums = new Map<string, THREE.Vector3>();
+  const keys: string[] = [];
+  const n = new THREE.Vector3();
+  geometry.computeBoundingSphere();
+  const grid = 1e5 / geometry.boundingSphere!.radius;
+  for (let i = 0; i < pos.count; i++) {
+    const key = [pos.getX(i), pos.getY(i), pos.getZ(i)].map((v) => Math.round(v * grid)).join();
+    keys.push(key);
+    const sum = sums.get(key) ?? new THREE.Vector3();
+    sums.set(key, sum.add(n.fromBufferAttribute(nor, i)));
+  }
+  for (let i = 0; i < pos.count; i++) {
+    n.copy(sums.get(keys[i])!).normalize();
+    nor.setXYZ(i, n.x, n.y, n.z);
+  }
+}
+
+/** Fine ripstop weave, used as both colour and bump. */
+function createWeave(): THREE.CanvasTexture {
+  const s = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = s;
+  const ctx = canvas.getContext('2d')!;
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const thread = (x + y) % 4 < 2 ? 205 : 168;
+      const v = thread + Math.random() * 24 + (x % 16 === 0 || y % 16 === 0 ? 26 : 0);
+      ctx.fillStyle = `rgb(${v},${v},${v})`;
+      ctx.fillRect(x, y, 1, 1);
     }
-    const joint = skinComponent(skinIndex, v, best);
-    const bone = bones[joint];
-    right[v] = bone && armBoneSide(bone.name) === 'R' ? 1 : 0;
   }
-
-  const source = index.array;
-  const kept: number[] = [];
-  for (let i = 0; i < source.length; i += 3) {
-    const a = source[i];
-    const b = source[i + 1];
-    const c = source[i + 2];
-    if (right[a] === 1 && right[b] === 1 && right[c] === 1) kept.push(a, b, c);
-  }
-  const IndexArray = skinIndex.count > 65535 ? Uint32Array : Uint16Array;
-  return new THREE.BufferAttribute(new IndexArray(kept), 1);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(22, 22);
+  tex.anisotropy = 4;
+  return tex;
 }
 
 export class FpsArms {
@@ -410,13 +429,9 @@ export class FpsArms {
   private readonly bones = new Map<string, THREE.Bone>();
   private readonly restQuats = new Map<string, THREE.Quaternion>();
   private readonly fingerBonesR: THREE.Bone[] = [];
-  private readonly limbs: { geometry: THREE.BufferGeometry; strong: THREE.BufferAttribute; both: THREE.BufferAttribute }[] = [];
-  /** The strong arm never moves relative to the gun, so it is solved once. */
   private strongPosed = false;
-  private supportShown = false;
   private readonly grips = new Map<SupportGrip, GripPose>();
   private supportKey = '';
-  private readonly supportAt = new THREE.Vector3(NaN, NaN, NaN);
   private readonly supportQuat = new THREE.Quaternion();
   private readonly supportFwd = new THREE.Vector3();
   private readonly supportPalm = new THREE.Vector3();
@@ -425,6 +440,7 @@ export class FpsArms {
   private readonly tmpQw = new THREE.Quaternion();
   private readonly tmpQp = new THREE.Quaternion();
   private readonly tmpP = new THREE.Vector3();
+  private readonly tmpWrist = new THREE.Vector3();
   private readonly tmpE = new THREE.Vector3();
   private readonly tmpDirA = new THREE.Vector3();
   private readonly tmpDirB = new THREE.Vector3();
@@ -433,6 +449,7 @@ export class FpsArms {
     this.root.name = 'fps_arms_rig';
     this.root.add(scene);
 
+    const sleeves: THREE.SkinnedMesh[] = [];
     // Collect every joint first (bones arrive with sanitised names, e.g.
     // "Finger_2_1R_034").
     scene.traverse((o) => {
@@ -444,17 +461,13 @@ export class FpsArms {
         }
       }
       if (o instanceof THREE.Mesh) {
-        if (o instanceof THREE.SkinnedMesh) {
-          const strong = strongArmIndex(o);
-          const both = o.geometry.getIndex();
-          if (strong && both) {
-            this.limbs.push({ geometry: o.geometry, strong, both });
-            o.geometry.setIndex(strong);
-          }
-        }
         o.frustumCulled = false;
         o.castShadow = false;
         o.receiveShadow = false;
+        if (o instanceof THREE.SkinnedMesh && (o.material as THREE.Material).name === 'FPS_Arm') {
+          sleeves.push(o);
+          return;
+        }
         const mats: THREE.Material[] = Array.isArray(o.material) ? o.material : [o.material];
         for (const raw of mats) {
           if (raw instanceof THREE.MeshStandardMaterial) {
@@ -469,6 +482,15 @@ export class FpsArms {
         }
       }
     });
+    const weave = createWeave();
+    const cloth = new THREE.MeshStandardMaterial({
+      color: 0x33382f, map: weave, bumpMap: weave, bumpScale: 0.6, roughness: 0.94, metalness: 0,
+      envMap: environment, envMapIntensity: 0.16, side: THREE.DoubleSide,
+    });
+    for (const mesh of sleeves) {
+      dressSleeve(mesh);
+      mesh.material = cloth;
+    }
   }
 
   static async load(environment: THREE.Texture): Promise<FpsArms> {
@@ -485,26 +507,20 @@ export class FpsArms {
   }
 
   /**
-   * Pose the arms on the gun: the strong hand wraps the grip, and on two-handed
-   * guns, or during any reload, the support palm goes to `support` (arm-mount
-   * space) in a blend between two holds. Bones are only
-   * re-solved when the support hand has moved.
+   * Pose both arms: the strong hand wraps the grip and the support palm goes to
+   * `support` (arm-mount space) in a blend between two holds. `body` maps the
+   * camera frame, where the shoulders are, to arm-mount space.
    */
-  pose(support: THREE.Vector3 | null = null, from: SupportGrip = 'under', to: SupportGrip = from, mix = 0): void {
+  pose(body: THREE.Matrix4, support: THREE.Vector3, from: SupportGrip, to: SupportGrip = from, mix = 0): void {
+    this.root.updateWorldMatrix(true, true);
+    this.solveArm(ARM_CHAIN_R, ARM_GRIP_WRIST_R, SHOULDER_R, ELBOW_R, ARM_HAND_QUAT_R, ARM_HAND_FWD_R, body);
     if (!this.strongPosed) {
       this.strongPosed = true;
-      this.root.updateWorldMatrix(true, true);
-      const shoulder = this.bones.get(ARM_R_NAMES.shoulder)!;
-      shoulder.parent!.worldToLocal(this.root.parent!.localToWorld(shoulder.position.copy(ARM_SHOULDER_R)));
-      this.root.updateWorldMatrix(true, true);
-      this.solveArm(ARM_CHAIN_R, ARM_GRIP_WRIST_R, ARM_ELBOW_POLE_R, ARM_HAND_QUAT_R);
       this.poseRightFingers();
     }
-    if (!support || !this.supportShown) return;
-    const key = `${from}|${to}|${mix.toFixed(4)}`;
-    if (key === this.supportKey && this.supportAt.distanceToSquared(support) < 1e-9) return;
     const a = this.grip(from);
     const b = this.grip(to);
+    const key = `${from}|${to}|${mix.toFixed(4)}`;
     if (key !== this.supportKey) {
       this.supportQuat.slerpQuaternions(a.quat, b.quat, mix);
       this.supportFwd.lerpVectors(a.fwd, b.fwd, mix).normalize();
@@ -512,18 +528,16 @@ export class FpsArms {
       for (let i = 0; i < a.fingers.length; i++) a.fingers[i].bone.quaternion.slerpQuaternions(a.fingers[i].quat, b.fingers[i].quat, mix);
       this.supportKey = key;
     }
-    this.supportAt.copy(support);
-    this.root.updateWorldMatrix(true, true);
-    const wrist = support.clone().addScaledVector(this.supportFwd, -0.082).addScaledVector(this.supportPalm, -0.03);
-    this.solveArm(ARM_CHAIN_L, wrist, ARM_ELBOW_POLE_L, this.supportQuat);
+    const wrist = this.tmpWrist.copy(support).addScaledVector(this.supportFwd, -0.082).addScaledVector(this.supportPalm, -0.03);
+    this.solveArm(ARM_CHAIN_L, wrist, SHOULDER_L, ELBOW_L, this.supportQuat, this.supportFwd, body);
   }
 
-  /** Show or hide the support arm. */
-  showSupport(shown: boolean): void {
-    if (shown === this.supportShown) return;
-    this.supportShown = shown;
+  /** Remember the support hand as it is now, so the next hold can blend out of it. */
+  keepPose(): void {
+    const now = this.supportQuat.clone();
+    const fingers = [...this.bones].filter(([n]) => /^Finger_\d_\dL_/.test(n)).map(([, bone]) => ({ bone, quat: bone.quaternion.clone() }));
+    this.grips.set('last', { quat: now, fwd: this.supportFwd.clone(), palm: this.supportPalm.clone(), fingers });
     this.supportKey = '';
-    for (const l of this.limbs) l.geometry.setIndex(shown ? l.both : l.strong);
   }
 
   /** Hand and finger pose for one hold, solved from the bind pose on first use. */
@@ -534,7 +548,7 @@ export class FpsArms {
     const wrist = this.bones.get(ARM_CHAIN_L[2]);
     const knuckle = [2, 3, 5].map((f) => this.fingerBone('L', f, 1));
     if (!wrist || knuckle.some((k) => !k)) throw new Error('arms.glb: support hand bones missing');
-    for (const [name, bone] of this.bones) if (armBoneSide(name) === 'L') bone.quaternion.copy(this.restQuats.get(name)!);
+    for (const [n, bone] of this.bones) if (/\dL_/.test(n)) bone.quaternion.copy(this.restQuats.get(n)!);
     this.root.updateWorldMatrix(true, true);
     const w = this.boneRigPoint(wrist, new THREE.Vector3());
     const [index, middle, pinky] = knuckle.map((k) => this.boneRigPoint(k!, new THREE.Vector3()));
@@ -544,7 +558,7 @@ export class FpsArms {
       return new THREE.Matrix4().makeBasis(f, n.clone().cross(f), n);
     };
     const rest = basis(middle.sub(w), index.sub(pinky));
-    const pose = SUPPORT_GRIP[name];
+    const pose = SUPPORT_GRIP[name === 'last' ? 'under' : name];
     const fwd = pose.fwd.clone().normalize();
     const palm = pose.palm.clone().addScaledVector(fwd, -pose.palm.dot(fwd)).normalize();
     const want = basis(fwd, palm.clone().cross(fwd));
@@ -611,7 +625,6 @@ export class FpsArms {
     this.tmpB.copy(q).multiply(this.tmpQw);
     bone.quaternion.copy(this.tmpQp.invert().multiply(this.tmpB));
     bone.updateMatrixWorld(true);
-    this.root.updateMatrixWorld(true);
   }
 
   /** Read a bone's position in the rig's own frame (root origin, root axes). */
@@ -640,66 +653,71 @@ export class FpsArms {
   }
 
   /**
-   * Analytic two-bone arm solve. The shoulder, elbow and wrist bones are reset
-   * to the bind pose, then the elbow is placed on the circle where the upper
-   * arm (shoulder -> elbow) and forearm (elbow -> wrist) both reach: on the
-   * side of the shoulder-wrist axis that `pole` points toward. Shoulder and
-   * elbow are re-oriented so the chain passes through that elbow, and the
-   * wrist is given `handQuat` (rig frame) so the palm holds the grip. All
-   * inputs are in arm-mount space, the space the rig root lives in.
+   * Analytic two-bone arm solve in arm-mount space. The shoulder is taken from
+   * the body, the elbow goes on the circle both arm bones reach: toward `hang`,
+   * and behind the hand so the wrist stays straight. The wrist then takes
+   * `handQuat`, with half of its roll shared by the forearm as in a real arm.
    */
-  private solveArm(chain: readonly [string, string, string], target: THREE.Vector3, pole: THREE.Vector3, handQuat: THREE.Quaternion): void {
-    const [shoulderName, elbowName, wristName] = chain;
-    const shoulder = this.bones.get(shoulderName);
-    const elbow = this.bones.get(elbowName);
-    const wrist = this.bones.get(wristName);
-    if (!shoulder || !elbow || !wrist) return;
-    for (const bone of [shoulder, elbow, wrist]) {
-      const rest = this.restQuats.get(bone.name);
-      if (rest) bone.quaternion.copy(rest);
-    }
-    this.root.updateWorldMatrix(true, true);
+  private solveArm(
+    chain: readonly [string, string, string],
+    target: THREE.Vector3,
+    shoulderAt: THREE.Vector3,
+    hang: THREE.Vector3,
+    handQuat: THREE.Quaternion,
+    handFwd: THREE.Vector3,
+    body: THREE.Matrix4,
+  ): void {
+    const [shoulder, elbow, wrist] = chain.map((name) => this.bones.get(name)!);
+    for (const bone of [shoulder, elbow, wrist]) bone.quaternion.copy(this.restQuats.get(bone.name)!);
+    const elbowRest = (elbow.userData.rest ??= elbow.position.clone()) as THREE.Vector3;
+    elbow.position.copy(elbowRest);
 
-    const s = this.boneRigPoint(shoulder, this.tmpP).clone();
-    const e0 = this.boneRigPoint(elbow, this.tmpE).clone();
-    const w0 = this.boneRigPoint(wrist, new THREE.Vector3());
-    const l1 = e0.distanceTo(s);
-    const l2 = w0.distanceTo(e0);
-
-    // Targets arrive in arm-mount space; the chain math runs in root-local
-    // (mount axes, origin at the rig root), which is mount space minus the
-    // rig root offset.
     const w = target.clone().sub(ARM_ROOT_POSITION);
-    const poleLocal = pole.clone().sub(ARM_ROOT_POSITION);
-    const sw = w.clone().sub(s);
-    const reach = sw.length();
-    const dist = Math.min(Math.max(reach, Math.abs(l1 - l2) * 1.0005 + 1e-4), (l1 + l2) * 0.9995);
-    const axis = sw.clone().normalize();
+    const s = shoulderAt.clone().applyMatrix4(body).sub(ARM_ROOT_POSITION);
+    shoulder.updateWorldMatrix(true, true);
+    const l1Rest = this.boneRigPoint(elbow, this.tmpE).distanceTo(this.boneRigPoint(shoulder, this.tmpP));
+    const l2 = this.boneRigPoint(wrist, this.tmpP).distanceTo(this.tmpE);
+    // Far targets stretch the upper arm, then pull the shoulder along. Near
+    // ones push it back, so the elbow never folds into a sharp V.
+    const axis = w.clone().sub(s);
+    let dist = axis.length();
+    axis.divideScalar(dist);
+    const stretch = THREE.MathUtils.clamp((dist / 0.97 - l2) / l1Rest, 1, MAX_STRETCH);
+    const l1 = l1Rest * stretch;
+    dist = THREE.MathUtils.clamp(dist, MIN_REACH, (l1 + l2) * 0.985);
+    s.copy(w).addScaledVector(axis, -dist);
+    elbow.position.multiplyScalar(stretch);
+    shoulder.parent!.worldToLocal(this.root.localToWorld(shoulder.position.copy(s)));
+
     const along = (l1 * l1 - l2 * l2 + dist * dist) / (2 * dist);
     const out = Math.sqrt(Math.max(0, l1 * l1 - along * along));
-    const bend = poleLocal.sub(s);
-    bend.addScaledVector(axis, -bend.dot(axis));
-    if (bend.lengthSq() < 1e-8) bend.set(0, -1, 0);
-    bend.normalize();
+    const bend = hang.clone().transformDirection(body).addScaledVector(handFwd, -0.7);
+    bend.addScaledVector(axis, -bend.dot(axis)).normalize();
     const e = s.clone().addScaledVector(axis, along).addScaledVector(bend, out);
 
-    // Directions are computed in root-local space; lift the rotation to world
-    // space through the rig root's world orientation before applying it.
-    this.root.getWorldQuaternion(this.tmpQw);
-    this.tmpDirA.copy(e0).sub(s).normalize().applyQuaternion(this.tmpQw);
-    this.tmpDirB.copy(e).sub(s).normalize().applyQuaternion(this.tmpQw);
-    this.preRotateRig(shoulder, this.tmpA.setFromUnitVectors(this.tmpDirA, this.tmpDirB));
-
-    const e1 = this.boneRigPoint(elbow, this.tmpE).clone();
-    const w1 = this.boneRigPoint(wrist, this.tmpP).clone();
-    // preRotateRig() overwrote tmpQw; read the root world orientation again.
-    this.root.getWorldQuaternion(this.tmpQw);
-    this.tmpDirA.copy(w1).sub(e1).normalize().applyQuaternion(this.tmpQw);
-    this.tmpDirB.copy(w).sub(e1).normalize().applyQuaternion(this.tmpQw);
-    this.preRotateRig(elbow, this.tmpA.setFromUnitVectors(this.tmpDirA, this.tmpDirB));
-
+    shoulder.updateWorldMatrix(true, true);
+    this.aimBone(shoulder, elbow, e);
+    this.aimBone(elbow, wrist, w);
     this.setRigQuat(wrist, handQuat);
-    this.root.updateMatrixWorld(true);
+    // Share the hand's roll with the forearm.
+    const roll = this.tmpA.copy(this.restQuats.get(wrist.name)!).invert().premultiply(wrist.quaternion);
+    const bone = this.tmpDirA.copy(wrist.position).normalize();
+    let twist = 2 * Math.atan2(roll.x * bone.x + roll.y * bone.y + roll.z * bone.z, roll.w);
+    if (twist > Math.PI) twist -= 2 * Math.PI;
+    if (twist < -Math.PI) twist += 2 * Math.PI;
+    elbow.quaternion.multiply(this.tmpB.setFromAxisAngle(bone, twist * 0.5));
+    elbow.updateWorldMatrix(false, true);
+    this.setRigQuat(wrist, handQuat);
+    wrist.updateWorldMatrix(false, true);
+  }
+
+  /** Swing `bone` so that its child joint `tip` points at `at` (root space). */
+  private aimBone(bone: THREE.Bone, tip: THREE.Bone, at: THREE.Vector3): void {
+    this.root.getWorldQuaternion(this.tmpQw);
+    const from = this.boneRigPoint(bone, new THREE.Vector3());
+    this.tmpDirA.copy(this.boneRigPoint(tip, new THREE.Vector3())).sub(from).normalize().applyQuaternion(this.tmpQw);
+    this.tmpDirB.copy(at).sub(from).normalize().applyQuaternion(this.tmpQw);
+    this.preRotateRig(bone, this.tmpA.setFromUnitVectors(this.tmpDirA, this.tmpDirB));
   }
 
   /** Trigger finger on the trigger; middle, ring and pinky wrapped around the front strap; thumb laid along the frame. */

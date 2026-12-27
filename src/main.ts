@@ -10,9 +10,10 @@ import { Ballistics } from './weapon/Ballistics';
 import { WeaponSystem } from './weapon/WeaponSystem';
 import { KillhouseMap } from './world/KillhouseMap';
 import { SimpleMaterials } from './world/SimpleMaterials';
+import { loadDummies } from './world/Dummies';
 import { TargetRange } from './world/Targets';
 import { BodycamHUD, type AimStance } from './ui/BodycamHUD';
-import { buildGun } from './guns';
+import { loadGunModels } from './guns';
 import { Gunsmith } from './ui/Gunsmith';
 import { ScopeView } from './ui/ScopeView';
 import { loadLoadouts, saveLoadouts } from './guns/loadouts';
@@ -50,6 +51,27 @@ function saveQuality(mode: QualityPreset): void {
     window.localStorage.setItem(QUALITY_KEY, mode);
   } catch {
     // Ignore: the preset just won't persist between visits.
+  }
+}
+
+const SETTINGS_KEY = 'killhouse.settings';
+
+function loadSettings(): DebugSettings {
+  const out = { ...DEFAULT_DEBUG_SETTINGS };
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(SETTINGS_KEY) ?? '{}') as Record<string, unknown>;
+    for (const [k, v] of Object.entries(DEFAULT_DEBUG_SETTINGS)) if (typeof saved[k] === typeof v) Object.assign(out, { [k]: saved[k] });
+  } catch {
+    // Missing, blocked or damaged storage: start from the defaults.
+  }
+  return out;
+}
+
+function saveSettings(s: DebugSettings): void {
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  } catch {
+    // Private windows: settings last until the tab closes.
   }
 }
 
@@ -141,7 +163,7 @@ async function main(): Promise<void> {
     return quality === 'potato' ? 0.55 : 0.6;
   }
 
-  const settings: DebugSettings = { ...DEFAULT_DEBUG_SETTINGS };
+  const settings = loadSettings();
   const audio = new SoundSynth();
   const input = new InputManager(canvas);
   // `?autostart=1` skips the click-to-capture overlay: play starts directly
@@ -203,7 +225,10 @@ async function main(): Promise<void> {
   function applySettings(s: DebugSettings): void {
     if (!game) return;
     game.rig.setDeadzoneDegrees(s.deadzone);
-    game.rig.setSpringStiffness(s.stiffness);
+    game.rig.sensitivityScale = s.sensitivity;
+    game.rig.aimSensitivity = s.aimSensitivity;
+    audio.setVolume(s.volume);
+    saveSettings(s);
     game.rig.setBobScale(s.bob);
     game.rig.setBaseFov(s.fov);
     // Balanced trims the most fill-rate-hungry bodycam effects; potato skips
@@ -442,7 +467,11 @@ async function main(): Promise<void> {
     const pistol = await loadPistol(renderer, (fraction) => {
       hud.setProgress(0.03 + Math.min(1, Math.max(0, fraction)) * 0.42, 'Loading pistol');
     });
-    hud.setProgress(0.46, 'Loading arms');
+    hud.setProgress(0.46, 'Loading guns');
+    const gunMasks = await loadGunModels(pistol.environment, (f) => hud.setProgress(0.46 + f * 0.17, 'Loading guns'));
+    hud.setProgress(0.64, 'Loading dummies');
+    const dummies = await loadDummies(pistol.environment);
+    hud.setProgress(0.67, 'Loading arms');
     const arms = await FpsArms.load(pistol.environment);
     await nextFrame();
 
@@ -470,7 +499,8 @@ async function main(): Promise<void> {
 
     hud.setProgress(0.84, 'Setting targets');
     await nextFrame();
-    const targets = new TargetRange(scene, pistol.environment, anisotropy);
+    const targets = new TargetRange(scene, pistol.environment, anisotropy, dummies);
+    for (const [minX, maxX, minZ, maxZ, height] of targets.solids) physics.addBox(minX, maxX, 0, height, minZ, maxZ);
     // Solid reset console so the player walks around it, not through it.
     physics.addBox(
       targets.resetSwitchPosition.x - 0.36,
@@ -481,7 +511,7 @@ async function main(): Promise<void> {
       targets.resetSwitchPosition.z + 0.36,
     );
     simpleMaterials = new SimpleMaterials(['killhouse_map', 'steel_target_range'].flatMap((n) => scene.getObjectByName(n) ?? []));
-    const popperTotal = targets.targets.reduce((count, t) => count + (t.kind === 'popper' ? 1 : 0), 0);
+    const popperTotal = targets.targets.reduce((count, t) => count + (t.kind === 'popper' || t.kind === 'dummy' ? 1 : 0), 0);
 
     hud.setProgress(0.88, 'Preparing ballistics');
     await nextFrame();
@@ -513,7 +543,7 @@ async function main(): Promise<void> {
       saveLoadouts(loadouts, id);
       weapon.equip(id, loadouts.fitted[id]);
     });
-    // `?gun=kh4&optic=scope4` overrides the saved loadout for one visit.
+    // `?gun=mp5&optic=scope2` overrides the saved loadout for one visit.
     const askedGun = GUN_ORDER.find((g) => g === query.get('gun'));
     if (askedGun) weapon.equip(askedGun, cleanLoadout(askedGun, Object.fromEntries(query)));
     else weapon.equip(loadouts.last, loadouts.fitted[loadouts.last]);
@@ -588,10 +618,11 @@ async function main(): Promise<void> {
 
     hud.setProgress(0.94, 'Calibrating camera');
     await nextFrame();
-    // Every gun shares its materials, so one fully fitted gun warms them all.
-    const sample = buildGun('br12', { optic: 'holo', side: 'combo' }, pistol.environment);
+    // Draw every gun once, so switching never waits for an upload.
+    gunMasks.forEach((t) => renderer.initTexture(t));
+    const rack = weapon.prebuild(loadouts.fitted);
     const marks = [...ballistics.decalSamples(), targets.markSample()];
-    scene.add(sample.root, ...marks);
+    scene.add(...rack, ...marks);
     // Low frame rates step the preset down during play, so the lower presets
     // are made ready too. The chosen one goes last and stays active.
     const chosen = quality;
@@ -605,8 +636,8 @@ async function main(): Promise<void> {
       drawEverything(game);
     }
     await sounds;
-    scene.remove(sample.root, ...marks);
-    sample.dispose();
+    scene.remove(...marks);
+    rack.forEach((r) => r.removeFromParent());
     post.render(1 / 60, ZERO_MOTION, 0);
     post.autoExpose.reset(renderer, 1.2);
 

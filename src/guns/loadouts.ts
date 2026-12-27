@@ -10,10 +10,13 @@ export interface SavedLoadouts {
 /** Fresh installs carry a light on every long gun: the range is dark. */
 const STARTER: Record<GunId, Loadout> = {
   g17: {},
-  vx9: { side: 'light', optic: 'reddot' },
-  kh4: { side: 'light', optic: 'holo', underbarrel: 'agrip' },
-  br12: { side: 'light' },
-  lr7: { side: 'light', optic: 'scope4' },
+  mp5: { side: 'light', optic: 'reddot' },
+  ak47: { side: 'light' },
+  akt: { side: 'light', muzzle: 'suppressor' },
+  aug: { side: 'light' },
+  garand: { side: 'light' },
+  m4s: { side: 'light' },
+  r870: { side: 'light' },
 };
 
 export function loadLoadouts(): SavedLoadouts {

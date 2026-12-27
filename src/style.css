@@ -468,6 +468,7 @@ kbd {
   align-items: center;
   justify-content: center;
   padding: clamp(14px, 4vh, 48px) clamp(14px, 4vw, 48px);
+  pointer-events: auto;
   overflow: hidden;
   background: rgba(4, 5, 6, 0.74);
   -webkit-backdrop-filter: blur(6px);

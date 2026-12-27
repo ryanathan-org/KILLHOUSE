@@ -1,16 +1,16 @@
 // Test bench for gun models. Run `npm run dev` and open /temp%20models/index.html
-// Query: ?gun=kh4&optic=scope4&muzzle=suppressor&view=side
+// Query: ?gun=mp5&optic=scope2&view=side
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
-import { buildGun, type GunAsset } from '../src/guns';
+import { buildGun, loadGunModels, type GunAsset } from '../src/guns';
 import { ATTACHMENTS, cleanLoadout, GUNS, GUN_ORDER, SLOTS, SLOT_LABEL, type GunId, type Loadout } from '../src/guns/catalog';
 
 type Built = Exclude<GunId, 'g17'>;
 const guns = GUN_ORDER.filter((g): g is Built => g !== 'g17');
 const q = new URLSearchParams(location.search);
-let gun = (guns.find((g) => g === q.get('gun')) ?? 'kh4') as Built;
+let gun = (guns.find((g) => g === q.get('gun')) ?? 'mp5') as Built;
 let loadout: Loadout = cleanLoadout(gun, Object.fromEntries(q));
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -104,6 +104,7 @@ function resize(): void {
 }
 addEventListener('resize', resize);
 resize();
+await loadGunModels(env);
 menu();
 rebuild();
 renderer.setAnimationLoop(() => {

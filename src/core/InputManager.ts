@@ -35,6 +35,8 @@ export class InputManager {
   private locked = false;
   private unlockedInput = false;
   private disposed = false;
+  /** Whether the browser granted unaccelerated mouse data. */
+  rawInput = false;
 
   onLockChange?: (locked: boolean) => void;
   onLockError?: () => void;
@@ -115,14 +117,19 @@ export class InputManager {
 
   requestPointerLock(): void {
     if (this.locked) return;
-    try {
-      const result = this.element.requestPointerLock() as unknown as Promise<void> | undefined;
-      if (result && typeof result.catch === 'function') {
-        result.catch(() => this.onLockError?.());
-      }
-    } catch {
-      this.onLockError?.();
-    }
+    // Raw input skips the system's pointer speed and acceleration. Browsers or
+    // systems without it reject the option, so the plain lock comes second.
+    const lock = (options?: { unadjustedMovement: boolean }): Promise<void> =>
+      Promise.resolve(this.element.requestPointerLock(options) as unknown as Promise<void> | undefined);
+    lock({ unadjustedMovement: true }).then(
+      () => (this.rawInput = true),
+      (error: unknown) => {
+        this.rawInput = false;
+        if (error instanceof DOMException && error.name === 'NotSupportedError') return lock().catch(() => this.onLockError?.());
+        this.onLockError?.();
+        return undefined;
+      },
+    );
   }
 
   exitPointerLock(): void {
@@ -233,10 +240,8 @@ export class InputManager {
         this.pointerNy = Math.max(-1, Math.min(1, ((event.clientY - rect.top) / rect.height) * 2 - 1));
       }
     }
-    const dx = Math.max(-320, Math.min(320, event.movementX || 0));
-    const dy = Math.max(-320, Math.min(320, event.movementY || 0));
-    this.deltaX += dx;
-    this.deltaY += dy;
+    this.deltaX += event.movementX || 0;
+    this.deltaY += event.movementY || 0;
   };
 
   private readonly handleMouseDown = (event: MouseEvent): void => {

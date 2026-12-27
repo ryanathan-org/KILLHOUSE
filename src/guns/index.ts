@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { PistolAsset } from '../weapon/ProceduralPistol';
-import { buildMuzzle, buildOptic, buildSide, buildUnderbarrel } from './attachments';
+import { buildMuzzle, buildOptic, buildSide } from './attachments';
 import { ATTACHMENTS, GUNS, resolveStats, type GunId, type GunStats, type Loadout } from './catalog';
-import { createGunMaterials, PartBuilder, type FinishColors, type GunMaterials } from './kit';
-import { buildGunParts } from './models';
+import { createGunMaterials, type FinishColors, type GunMaterials } from './kit';
+import { gunMask, gunPart, hasPart, POINTS, type BuiltGun } from './models';
 
 /** A gun with its loadout fitted, ready to be carried or shown on the bench. */
 export interface GunAsset {
@@ -25,8 +25,10 @@ export interface GunAsset {
   reticle: THREE.Object3D | null;
   hasLight: boolean;
   hasLaser: boolean;
-  /** Support hand targets in weapon-root metres; null for one-handed guns. */
-  support: THREE.Vector3 | null;
+  /** Shouldered two-handed gun, as opposed to the pistol. */
+  long: boolean;
+  /** Support hand targets in weapon-root metres. */
+  support: THREE.Vector3;
   magHand: THREE.Vector3;
   /** Where the support hand closes the action after an empty reload (two-handed guns). */
   boltHand: THREE.Vector3;
@@ -38,12 +40,7 @@ export interface GunAsset {
   dispose(): void;
 }
 
-const FINISHES: Record<string, FinishColors> = {
-  stock: { receiver: 0x26282b, furniture: 0x1b1c1e },
-  tan: { receiver: 0x6e5c43, furniture: 0x7a674c },
-  olive: { receiver: 0x33382a, furniture: 0x414833 },
-  grey: { receiver: 0x565b60, furniture: 0x484d52 },
-};
+const FITTINGS: FinishColors = { receiver: 0x272828, furniture: 0x1f1f20 };
 
 const SCALE = 0.1;
 const OFFSET = new THREE.Vector3(0, -0.06, -0.045);
@@ -53,14 +50,9 @@ export function rawToRoot(x: number, y: number, z: number): THREE.Vector3 {
   return new THREE.Vector3(-x * SCALE, y * SCALE, -z * SCALE).add(OFFSET);
 }
 
-const materialCache = new Map<string, GunMaterials>();
-function materialsFor(finish: string, env: THREE.Texture | null): GunMaterials {
-  let m = materialCache.get(finish);
-  if (!m) {
-    m = createGunMaterials(env, FINISHES[finish] ?? FINISHES.stock);
-    materialCache.set(finish, m);
-  }
-  return m;
+let fittings: GunMaterials | null = null;
+function fittingMaterials(env: THREE.Texture | null): GunMaterials {
+  return (fittings ??= createGunMaterials(gunMask('parts'), env, FITTINGS));
 }
 
 function anchor(parent: THREE.Object3D, name: string, x: number, y: number, z: number): THREE.Object3D {
@@ -101,13 +93,14 @@ function mergeStatic(root: THREE.Object3D, moving: readonly THREE.Object3D[]): v
   walk(root);
   for (const m of old) {
     m.removeFromParent();
-    m.geometry.dispose();
   }
   for (const [mat, geos] of buckets) {
     const merged = mergeGeometries(geos, false);
     for (const g of geos) g.dispose();
     if (!merged) throw new Error('guns: static merge failed');
-    root.add(new THREE.Mesh(merged, mat));
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.userData.own = true;
+    root.add(mesh);
   }
 }
 
@@ -116,53 +109,57 @@ function isShown(o: THREE.Object3D, root: THREE.Object3D): boolean {
   return true;
 }
 
+/** Free what this gun built for itself; the loaded models are shared. */
 function disposeGeometry(root: THREE.Object3D): void {
   root.traverse((o) => {
     if (!(o instanceof THREE.Mesh)) return;
-    o.geometry.dispose();
+    if (o.userData.own || o.material instanceof THREE.MeshBasicMaterial) o.geometry.dispose();
     if (o.material instanceof THREE.MeshBasicMaterial) o.material.dispose();
   });
 }
 
-/** Build one of the in-house guns with everything in `loadout` fitted. */
-export function buildGun(id: Exclude<GunId, 'g17'>, loadout: Loadout, env: THREE.Texture | null): GunAsset {
-  const mats = materialsFor(loadout.finish ?? 'stock', env);
-  const parts = buildGunParts(id, mats, loadout);
+/** Build one of the long guns with everything in `loadout` fitted. */
+export function buildGun(id: BuiltGun, loadout: Loadout, env: THREE.Texture | null): GunAsset {
+  const mats = fittingMaterials(env);
+  const pts = POINTS[id];
+  const style = GUNS[id].reloadStyle;
+  const part = (name: string): THREE.Group => gunPart(id, name);
   const root = new THREE.Group();
   root.name = `gun_${id}`;
   root.scale.setScalar(SCALE);
   root.rotation.y = Math.PI;
   root.position.copy(OFFSET);
-  root.add(parts.body, parts.slide, parts.magazine, parts.irons);
 
-  const triggerPivot = new THREE.Group();
-  triggerPivot.position.set(0, 0.87, -0.13);
-  const t = new PartBuilder();
-  t.side('steel', [[0.0, 0.04], [0.06, 0.0], [0.03, -0.1], [0.08, -0.2], [0.03, -0.2], [-0.03, -0.1], [-0.03, 0.02]], 0.07, { bevel: 0.01 });
-  triggerPivot.add(t.build(mats, 'trigger'));
-  root.add(triggerPivot);
+  const slide = hasPart(id, 'slide') ? part('slide') : new THREE.Group();
+  const magazine = part(style === 'shell' ? 'shell' : 'mag');
+  // Loose shells and clips are modelled lying on the origin.
+  if (style !== 'mag') magazine.position.set(0, pts.magHand[1] + (style === 'shell' ? 0.16 : -0.6), pts.magHand[2]);
+  const triggerPivot = part('trigger');
+  root.add(part('body'), slide, magazine, triggerPivot);
 
-  const { optic: om, muzzle: mm, under: um, side: sm } = parts.mount;
-  let sightY = parts.ironY;
+  const { optic: om, muzzle: mm, under: um, side: sm } = pts.mount;
+  let sightY = pts.ironY;
   let reticle: THREE.Object3D | null = null;
   if (loadout.optic) {
-    const o = buildOptic(loadout.optic, mats);
-    o.group.position.set(...om);
+    const own = loadout.optic === 'reddot' && hasPart(id, 'optic') ? part('optic') : null;
+    const o = buildOptic(loadout.optic, mats, false, own);
+    if (!own) o.group.position.set(...om);
     root.add(o.group);
-    parts.irons.visible = false;
-    sightY = om[1] + o.axis;
+    sightY = own ? OWN_DOT_Y : om[1] + o.axis;
     reticle = o.reticle;
   }
-  const bore = id === 'br12' ? 0.125 : id === 'lr7' ? 0.105 : id === 'kh4' ? 0.085 : 0.075;
-  const device = buildMuzzle(loadout.muzzle, mats, bore);
-  device.group.position.set(...mm);
-  if (id === 'br12' && !loadout.muzzle) {
-    device.group.visible = false;
-    device.length = 0;
+  let crown = 0;
+  if (loadout.muzzle === 'suppressor' && hasPart(id, 'suppressor')) {
+    root.add(part('suppressor'));
+    crown = OWN_SUPPRESSOR;
+  } else if (loadout.muzzle) {
+    const device = buildMuzzle(loadout.muzzle, mats, pts.bore);
+    device.group.position.set(...mm);
+    root.add(device.group);
+    crown = device.length;
   }
-  root.add(device.group);
   if (loadout.underbarrel) {
-    const u = buildUnderbarrel(loadout.underbarrel, mats);
+    const u = gunPart('parts', loadout.underbarrel, mats);
     u.position.set(...um);
     root.add(u);
   }
@@ -175,34 +172,41 @@ export function buildGun(id: Exclude<GunId, 'g17'>, loadout: Loadout, env: THREE
     lens.add(s.lens);
     laser.add(s.laser);
   }
-  mergeStatic(root, [parts.slide, parts.magazine, triggerPivot]);
-  // The shotgun's loose shell only shows in the hand while loading.
-  if (GUNS[id].reloadStyle === 'shell') parts.magazine.visible = false;
+  mergeStatic(root, [slide, magazine, triggerPivot]);
+  // Loose shells and clips only show in the hand while loading.
+  if (style !== 'mag') magazine.visible = false;
   setShadows(root);
 
-  const vertical = loadout.underbarrel === 'vgrip';
-  const hold = vertical ? rawToRoot(um[0], um[1] - 0.42, um[2]) : rawToRoot(...parts.support);
+  // The AUG has its own fold-down front grip.
+  const vertical = loadout.underbarrel === 'vgrip' || id === 'aug';
+  const hold = loadout.underbarrel === 'vgrip' ? rawToRoot(um[0], um[1] - 0.42, um[2]) : rawToRoot(...pts.support);
   return {
     id, loadout, stats: resolveStats(id, loadout), root,
-    slide: parts.slide, slideTravel: parts.slideTravel, magazine: parts.magazine, triggerPivot,
-    muzzle: anchor(root, 'muzzle', mm[0], mm[1], mm[2] + device.length + 0.08),
+    slide, slideTravel: pts.slideTravel, magazine, triggerPivot,
+    muzzle: anchor(root, 'muzzle', mm[0], mm[1], mm[2] + crown + 0.08),
     flashlightLens: anchor(root, 'lens', lens.x, lens.y, lens.z),
     laserEmitter: anchor(root, 'laser', laser.x, laser.y, laser.z),
-    ejectPort: anchor(root, 'eject', ...parts.eject),
+    ejectPort: anchor(root, 'eject', ...pts.eject),
     sightY: rawToRoot(0, sightY, 0).y,
     reticle, hasLight: !!loadout.side, hasLaser: loadout.side === 'combo',
-    support: hold, magHand: rawToRoot(...parts.magHand), verticalGrip: vertical,
-    boltHand: rawToRoot(...parts.boltHand), magWell: new THREE.Vector3(0, 0.8, parts.magHand[2]), magRake: 0.1,
+    long: true, support: hold, magHand: rawToRoot(...pts.magHand), verticalGrip: vertical,
+    boltHand: rawToRoot(...pts.boltHand), magWell: new THREE.Vector3(0, style === 'mag' ? 0.9 : magazine.position.y, pts.magHand[2]), magRake: style === 'mag' ? 0.1 : 0,
     dispose: () => disposeGeometry(root),
   };
 }
+
+/** Sight axis of the MP5SD's own red dot, and the length of the AK Tactical's own suppressor. */
+const OWN_DOT_Y = 2.2;
+const OWN_SUPPRESSOR = 1.87;
+/** Support palm against the strong hand on a pistol grip, weapon-root metres. */
+const PISTOL_HOLD = new THREE.Vector3(-0.015, -0.042, -0.006);
 
 /**
  * The supplied G17 GLB with attachments hung on it. The pistol meshes are
  * shared; only the extra hardware is created and removed per loadout.
  */
 export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Texture | null): GunAsset {
-  const mats = materialsFor('stock', env);
+  const mats = fittingMaterials(env);
   const extras: THREE.Object3D[] = [];
   const root = pistol.root;
   const slideZ = (pistol.slide.userData.baseZ ??= pistol.slide.position.z) as number;
@@ -236,10 +240,7 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
   pistol.magazine.geometry.computeBoundingBox();
   const box = pistol.magazine.geometry.boundingBox!.clone().applyMatrix4(pistol.magazine.matrix);
   if (loadout.magazine) {
-    const p = new PartBuilder();
-    p.box('black', [0.23, 0.5, 0.44], [0, -0.08, -0.02], undefined, 0.035);
-    p.box('black', [0.26, 0.07, 0.49], [0, -0.34, -0.02], undefined, 0.03);
-    const g = p.build(mats, 'pistol_extmag');
+    const g = gunPart('parts', 'pistol_mag', mats);
     // The grip rakes back, so the base plate sits behind the magazine's middle.
     g.position.set(0, box.min.y, box.min.z + 0.27);
     g.rotation.x = PISTOL.magTilt;
@@ -256,12 +257,12 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
     id: 'g17', loadout, stats: resolveStats('g17', loadout), root,
     slide: pistol.slide, slideTravel: 0.36, magazine: pistol.magazine, triggerPivot: pistol.triggerPivot,
     muzzle, flashlightLens: pistol.flashlightLens, laserEmitter: pistol.laserEmitter, ejectPort,
-    sightY, reticle, hasLight: true, hasLaser: true, support: null, verticalGrip: false,
+    sightY, reticle, hasLight: true, hasLaser: true, long: false, support: PISTOL_HOLD.clone(), verticalGrip: false,
     magHand: rawToRoot(0, box.min.y + 0.1, box.min.z + 0.27), boltHand: new THREE.Vector3(),
     magWell: new THREE.Vector3(0, box.max.y, box.max.z - 0.2), magRake: Math.tan(PISTOL.magTilt),
     dispose: () => {
       for (const e of extras) {
-        e.parent?.remove(e);
+        e.removeFromParent();
         disposeGeometry(e);
       }
     },
@@ -272,3 +273,4 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
 const PISTOL = { slideTop: 1.2, opticZ: -0.62, magTilt: 0.2 } as const;
 
 export { ATTACHMENTS, GUNS };
+export { loadGunModels } from './models';

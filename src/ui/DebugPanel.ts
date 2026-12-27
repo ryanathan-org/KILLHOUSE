@@ -3,7 +3,9 @@ export type QualityPreset = 'high' | 'balanced' | 'potato';
 export interface DebugSettings {
   fisheye: number;
   deadzone: number;
-  stiffness: number;
+  sensitivity: number;
+  aimSensitivity: number;
+  volume: number;
   exposure: number;
   grain: number;
   chromatic: number;
@@ -18,7 +20,9 @@ export interface DebugSettings {
 export const DEFAULT_DEBUG_SETTINGS: DebugSettings = {
   fisheye: 0.72,
   deadzone: 4.5,
-  stiffness: 150,
+  sensitivity: 1,
+  aimSensitivity: 1,
+  volume: 0.82,
   exposure: 0,
   grain: 0.55,
   chromatic: 0.5,
@@ -47,9 +51,11 @@ const pct = (v: number): string => `${Math.round(v * 100)}%`;
 const signedEv = (v: number): string => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)} EV`;
 
 const SLIDERS: SliderDef[] = [
+  { key: 'sensitivity', label: 'MOUSE SENSITIVITY', min: 0.1, max: 4, step: 0.05, format: (v) => `${v.toFixed(2)}x` },
+  { key: 'aimSensitivity', label: 'AIMED SENSITIVITY', min: 0.2, max: 2, step: 0.05, format: (v) => `${v.toFixed(2)}x` },
+  { key: 'volume', label: 'VOLUME', min: 0, max: 1, step: 0.01, format: pct },
   { key: 'fisheye', label: 'FISHEYE LENS', min: 0, max: 1, step: 0.01, format: pct },
   { key: 'deadzone', label: 'AIM DEADZONE', min: 0, max: 12, step: 0.1, format: (v) => `${v.toFixed(1)}°` },
-  { key: 'stiffness', label: 'SPRING STIFFNESS', min: 40, max: 360, step: 1, format: (v) => v.toFixed(0) },
   { key: 'exposure', label: 'EXPOSURE BIAS', min: -2, max: 2, step: 0.05, format: signedEv },
   { key: 'grain', label: 'SENSOR GRAIN', min: 0, max: 1.5, step: 0.01, format: pct },
   { key: 'chromatic', label: 'CHROMATIC ABERRATION', min: 0, max: 1, step: 0.01, format: pct },

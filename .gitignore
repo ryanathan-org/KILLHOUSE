@@ -1,1 +1,3 @@
 node_modules/.vite/
+__pycache__/
+gun_models/supplied/

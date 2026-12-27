@@ -890,6 +890,16 @@ export class Ballistics {
     if (hit.targetId !== null) {
       const energyScale = THREE.MathUtils.clamp(energyJ / (0.5 * BULLET_MASS_KG * MUZZLE_SPEED * MUZZLE_SPEED), 0.65, 1.25);
       const result = this.targets.hit(hit.targetId, point, normal, dirAtImpact, energyScale);
+      if (result?.kind === 'dummy') {
+        // Foam and vinyl: a dull thud and crumbs, no ringing steel.
+        this.spawnDebris(point, normal, [0xd9cdb8, 0xb9a98c, 0x4a4640], 12, 0.8);
+        this.spawnSmoke(point, normal, 2, 0xa89c88, 0.4, 0.8);
+        this.audio.impact('rubber', distance);
+        this.options.onTargetHit?.(result, result.label);
+        this.targetHits += 1;
+        this.finishImpact({ surface: 'target', distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: hit.targetId });
+        return;
+      }
       this.spawnSparks(point, normal, 26, 0xffd684, 1.55);
       this.spawnDebris(point, normal, [0xe8e6df, 0xcfcdc6, 0x3a3a3c, 0xe4b33a], 9, 1.25);
       this.spawnSmoke(point, normal, 2, 0x77766f, 0.55, 0.85);

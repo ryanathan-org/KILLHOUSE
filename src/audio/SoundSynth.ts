@@ -29,7 +29,6 @@ export class SoundSynth {
   private noiseWhite: AudioBuffer | null = null;
   private noiseBrown: AudioBuffer | null = null;
   private ambientStarted = false;
-  private unlockPromise: Promise<void> | null = null;
   private samples: Partial<Record<WeaponSample, AudioBuffer>> = {};
   private shotFlip = 0;
 
@@ -40,30 +39,20 @@ export class SoundSynth {
     return this.ctx !== null && this.ctx.state === 'running';
   }
 
-  /** Create/resume the AudioContext. Must be called from a user gesture. */
-  unlock(): Promise<void> {
-    if (this.unlockPromise) {
-      if (this.ctx && this.ctx.state === 'suspended') {
-        return this.ctx.resume().then(() => undefined).catch(() => undefined);
-      }
-      return this.unlockPromise;
-    }
-    this.unlockPromise = this.initialize().catch((error: unknown) => {
-      console.warn('[SoundSynth] Audio initialization failed', error);
-      this.unlockPromise = null;
-    });
-    return this.unlockPromise;
+  /** Start sound output. Must be called from a user gesture. */
+  async unlock(): Promise<void> {
+    this.initialize();
+    if (this.ctx?.state === 'suspended') await this.ctx.resume().catch(() => undefined);
   }
 
-  private async initialize(): Promise<void> {
+  /** Build the audio graph. Slow (about 100 ms), so preload() does it behind the loading screen. */
+  private initialize(): void {
+    if (this.ctx) return;
     const AudioCtor: typeof AudioContext | undefined =
       window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtor) return;
     const ctx = new AudioCtor({ latencyHint: 'interactive' });
     this.ctx = ctx;
-    if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => undefined);
-    }
 
     const master = ctx.createGain();
     master.gain.value = this.muted ? 0 : this.volume;
@@ -103,6 +92,7 @@ export class SoundSynth {
    * context can decode before the click that a live AudioContext needs.
    */
   async preload(): Promise<void> {
+    this.initialize();
     if (typeof OfflineAudioContext === 'undefined') return;
     const ctx = new OfflineAudioContext(1, 1, 48000);
     await Promise.all(
@@ -521,6 +511,78 @@ export class SoundSynth {
     }
   }
 
+  /** Bulb glass burst followed by a scatter of tinkling shards. */
+  glassBreak(distance: number): void {
+    if (!this.ctx) return;
+    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
+    const v = 1 / (1 + distance * 0.07);
+    this.noiseBurst(t, 0.07, { type: 'highpass', freq: 2600, q: 0.7, peak: 0.46 * v, wet: 0.32, attack: 0.0008 });
+    this.noiseBurst(t + 0.008, 0.2, { type: 'bandpass', freq: 4800, freqEnd: 2200, q: 1.15, peak: 0.34 * v, wet: 0.4, attack: 0.002 });
+    this.tone('triangle', 3100, 1800, 0.16, 0.13 * v, t, 0.35, 0.001, 0.7);
+    const shards = 4 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < shards; i++) {
+      const when = t + 0.02 + Math.random() * 0.2;
+      const f = 3200 + Math.random() * 3600;
+      this.noiseBurst(when, 0.045 + Math.random() * 0.04, { type: 'bandpass', freq: f, q: 2.4, peak: (0.1 + Math.random() * 0.08) * v, wet: 0.3, attack: 0.001 });
+      this.tone('sine', f * 0.72, f * 0.66, 0.05 + Math.random() * 0.05, 0.05 * v, when, 0.3, 0.001, 0.9);
+    }
+  }
+
+  /** Splintering crack for crates and plywood barricades. */
+  woodBreak(distance: number): void {
+    if (!this.ctx) return;
+    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
+    const v = 1 / (1 + distance * 0.06);
+    this.noiseBurst(t, 0.18, { type: 'bandpass', freq: 760, freqEnd: 320, q: 1.1, peak: 0.55 * v, wet: 0.3, attack: 0.001 });
+    this.noiseBurst(t + 0.01, 0.06, { type: 'highpass', freq: 2300, q: 0.8, peak: 0.22 * v, wet: 0.2, attack: 0.001 });
+    this.tone('triangle', 150, 62, 0.16, 0.42 * v, t, 0.24, 0.002, 0.55);
+    for (let i = 0; i < 4; i++) {
+      const when = t + 0.015 + Math.random() * 0.14;
+      this.noiseBurst(when, 0.028 + Math.random() * 0.03, { type: 'bandpass', freq: 850 + Math.random() * 1400, q: 2.2, peak: (0.12 + Math.random() * 0.1) * v, wet: 0.22, attack: 0.001 });
+    }
+  }
+
+  /** Hollow dent thunk for a blue drum taking a round. */
+  drumDent(distance: number): void {
+    if (!this.ctx) return;
+    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
+    const v = 1 / (1 + distance * 0.06);
+    this.tone('sine', 178, 64, 0.2, 0.55 * v, t, 0.22, 0.002, 0.45);
+    this.tone('triangle', 96, 68, 0.16, 0.24 * v, t, 0.26, 0.004, 0.7);
+    this.noiseBurst(t, 0.07, { type: 'bandpass', freq: 540, q: 1.2, peak: 0.34 * v, wet: 0.25, attack: 0.001 });
+    this.noiseBurst(t, 0.03, { type: 'bandpass', freq: 2600, q: 2.4, peak: 0.16 * v, wet: 0.2, attack: 0.001 });
+  }
+
+  /** Red drum explosion: deep pressure wave, fireball roar and shrapnel. */
+  drumBlast(distance: number): void {
+    if (!this.ctx) return;
+    const t = this.now + Math.min(0.3, distance / 343) + 0.001;
+    const v = 1 / (1 + distance * 0.05);
+    this.tone('sine', 92, 26, 0.55, 1.15 * v, t, 0.4, 0.002, 0.4);
+    this.tone('triangle', 170, 44, 0.32, 0.62 * v, t, 0.32, 0.002, 0.35);
+    this.noiseBurst(t, 0.09, { type: 'lowpass', freq: 1800, freqEnd: 420, q: 0.7, peak: 0.72 * v, wet: 0.35, attack: 0.001 });
+    this.noiseBurst(t + 0.015, 0.6, { type: 'bandpass', freq: 420, freqEnd: 120, q: 0.65, peak: 0.66 * v, wet: 0.75, attack: 0.012, brown: true });
+    this.noiseBurst(t, 0.06, { type: 'highpass', freq: 2400, q: 0.8, peak: 0.34 * v, wet: 0.4, attack: 0.0008 });
+    for (let i = 0; i < 5; i++) {
+      const when = t + 0.07 + Math.random() * 0.35;
+      const f = 900 + Math.random() * 1500;
+      this.noiseBurst(when, 0.06, { type: 'bandpass', freq: f, q: 3, peak: (0.08 + Math.random() * 0.07) * v, wet: 0.55, attack: 0.003 });
+    }
+  }
+
+  /** Short electrical buzz and crackle for shot-out signs and lamp sparks. */
+  sparkZap(distance: number): void {
+    if (!this.ctx) return;
+    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
+    const v = 1 / (1 + distance * 0.07);
+    this.tone('square', 145 + Math.random() * 60, 62, 0.12, 0.16 * v, t, 0.2, 0.001, 0.4);
+    this.tone('sawtooth', 2400 + Math.random() * 900, 520, 0.07, 0.09 * v, t, 0.25, 0.001, 0.7);
+    for (let i = 0; i < 3; i++) {
+      const when = t + i * (0.018 + Math.random() * 0.022);
+      this.noiseBurst(when, 0.025, { type: 'highpass', freq: 3200 + Math.random() * 1800, q: 0.9, peak: (0.22 + Math.random() * 0.12) * v, wet: 0.25, attack: 0.0008 });
+    }
+  }
+
   /** Tiny brass ping when a casing bounces on concrete. */
   shellTinkle(volume = 0.12, pitch = 1): void {
     if (!this.ctx) return;
@@ -541,7 +603,7 @@ export class SoundSynth {
     if (this.ctx) {
       void this.ctx.close().catch(() => undefined);
       this.ctx = null;
-      this.unlockPromise = null;
+
       this.ambientStarted = false;
     }
   }

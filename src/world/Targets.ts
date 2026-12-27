@@ -2,11 +2,12 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { batchSiblings } from '../core/batch';
 import { Spring } from '../core/Spring';
+import { DUMMY_SPOTS, type DummyModels, type DummyName } from './Dummies';
 import { zoneMaskAt } from './KillhouseMap';
 import type { TargetPingKind } from '../audio/SoundSynth';
 import { createLeadSplatterTexture, getPlateTextures } from './ProceduralTex';
 
-export type TargetKind = 'gong' | 'torso' | 'popper';
+export type TargetKind = 'gong' | 'torso' | 'popper' | 'dummy';
 export type TargetPaint = 'white' | 'yellow';
 
 interface TargetSpec {
@@ -21,7 +22,7 @@ interface TargetSpec {
 }
 
 export interface TargetHitResult {
-  kind: TargetPingKind;
+  kind: TargetPingKind | 'dummy';
   pitchScale: number;
   knockedNow: boolean;
   label: string;
@@ -44,6 +45,8 @@ interface TargetRuntime {
   swingX?: Spring;
   swingZ?: Spring;
   popperSpring?: Spring;
+  /** Dummies: falls about its feet, along this axis, after enough damage. */
+  tilt?: { spring: Spring; axis: THREE.Vector3; health: number };
   knocked: boolean;
   marks: THREE.Mesh[];
   hitCount: number;
@@ -53,6 +56,9 @@ interface TargetRuntime {
 }
 
 const CEILING_PIVOT_Y = 3.48;
+/** Body shots a dummy takes before it falls; the head counts three times. */
+const DUMMY_HEALTH = 3;
+const HEAD_HEIGHT = 1.4;
 
 // 28 steel plates: hanging gongs, torso plates and knock-down poppers spread
 // through the eight killhouse bays, the corridor spine and the 25 m deep range
@@ -186,7 +192,10 @@ export class TargetRange {
   private readonly labelTexture: THREE.CanvasTexture;
   private hitCountTotal = 0;
 
-  constructor(scene: THREE.Scene, environment: THREE.Texture | null, anisotropy = 8) {
+  /** Props the player cannot walk through: minX, maxX, minZ, maxZ, height. */
+  readonly solids: [number, number, number, number, number][] = [];
+
+  constructor(scene: THREE.Scene, environment: THREE.Texture | null, anisotropy: number, dummies: DummyModels) {
     this.group.name = 'steel_target_range';
     scene.add(this.group);
 
@@ -219,8 +228,68 @@ export class TargetRange {
       this.targets.push(this.buildTarget(index, spec, environment, anisotropy));
     });
 
+    for (const name of Object.keys(DUMMY_SPOTS) as DummyName[]) this.buildDummy(name, dummies);
+
     this.buildResetSwitch(scene, environment);
     this.buttonMesh.getWorldPosition(this.buttonWorldPosition);
+  }
+
+  private buildDummy(name: DummyName, models: DummyModels): void {
+    const [x, z, yaw] = DUMMY_SPOTS[name];
+    const { skin, hit } = models[name];
+    const id = this.targets.length;
+    const root = new THREE.Group();
+    root.name = `dummy_${name}`;
+    root.position.set(x, 0, z);
+    const body = new THREE.Group();
+    body.userData.targetId = id;
+    skin.rotation.y = hit.rotation.y = yaw;
+    body.add(skin, hit);
+    root.add(body);
+    this.group.add(root);
+    const prop = name === 'imposter';
+    if (prop) this.solids.push([x - 0.33, x + 0.33, z - 0.36, z + 0.36, 0.95]);
+    const runtime: TargetRuntime = {
+      id, label: name.toUpperCase(), kind: 'dummy', root, plateGroup: body, facingGroup: root,
+      spec: { kind: 'dummy', x, centerY: 1, z, yaw, paint: 'white', size: 0.4 },
+      plateHalfThickness: 0, halfWidth: 0.4, halfHeight: 0.9, isRound: false,
+      tilt: { spring: new Spring(0, 60, 9, 1), axis: new THREE.Vector3(1, 0, 0), health: prop ? Infinity : DUMMY_HEALTH },
+      knocked: false, marks: [], hitCount: 0, pitchScale: 1, zoneMask: zoneMaskAt(x, z),
+    };
+    this.targets.push(runtime);
+    this.targetsById.set(id, runtime);
+  }
+
+  /** Dummies rock on their feet and go down along the shot. */
+  private hitDummy(target: TargetRuntime, point: THREE.Vector3, normal: THREE.Vector3, direction: THREE.Vector3, energy: number): TargetHitResult {
+    const tilt = target.tilt!;
+    const body = target.plateGroup;
+    const mark = new THREE.Mesh(this.splashGeometry, this.leadMaterial);
+    mark.scale.setScalar(0.045);
+    mark.position.copy(point).addScaledVector(normal, 0.006);
+    mark.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+    mark.raycast = () => undefined;
+    mark.renderOrder = 2;
+    this.group.add(mark);
+    body.attach(mark);
+    target.marks.push(mark);
+    if (target.marks.length > 24) target.marks.shift()!.removeFromParent();
+
+    let knockedNow = false;
+    if (!target.knocked) {
+      if (Number.isFinite(tilt.health)) {
+        tilt.axis.set(direction.z, 0, -direction.x).normalize();
+        const height = body.worldToLocal(point.clone()).y;
+        tilt.health -= energy * (height > HEAD_HEIGHT ? 3 : 1);
+        if (tilt.health <= 0) {
+          target.knocked = knockedNow = true;
+          tilt.spring.configure(11, 3.4, 1);
+          tilt.spring.target = Math.PI / 2 - 0.09;
+        }
+        tilt.spring.impulse(knockedNow ? 1.6 : 0.5 * energy);
+      }
+    }
+    return { kind: 'dummy', pitchScale: 1, knockedNow, label: target.label };
   }
 
   private buildTarget(id: number, spec: TargetSpec, environment: THREE.Texture | null, anisotropy: number): TargetRuntime {
@@ -642,6 +711,13 @@ export class TargetRange {
       } else if (target.kind === 'popper' && target.swing && target.popperSpring) {
         target.popperSpring.step(stepDt);
         target.swing.rotation.x = THREE.MathUtils.clamp(target.popperSpring.value, -1.36, 0.08);
+      } else if (target.tilt) {
+        const { spring, axis } = target.tilt;
+        spring.step(stepDt);
+        const angle = THREE.MathUtils.clamp(spring.value, -0.3, Math.PI / 2 - 0.06);
+        target.plateGroup.quaternion.setFromAxisAngle(axis, angle);
+        // Lying flat, the back rests on the floor instead of sinking into it.
+        target.plateGroup.position.y = Math.max(0, Math.sin(angle)) * 0.12;
       }
     }
 
@@ -704,6 +780,8 @@ export class TargetRange {
     if (!target) return null;
     this.hitCountTotal += 1;
     target.hitCount += 1;
+
+    if (target.tilt) return this.hitDummy(target, worldPoint, worldNormal, worldDirection, energyScale);
 
     // Local hit coordinates on the plate group for splatter placement.
     const localPoint = target.plateGroup.worldToLocal(worldPoint.clone());
@@ -768,7 +846,7 @@ export class TargetRange {
       }
     }
 
-    const kind: TargetPingKind = target.kind;
+    const kind = target.kind;
     return {
       kind,
       pitchScale: target.pitchScale * (1 + (Math.random() - 0.5) * 0.025),
@@ -783,10 +861,15 @@ export class TargetRange {
     this.buttonPress.impulse(4.4);
     this.hitCountTotal = 0;
     for (const target of this.targets) {
-      for (const mark of target.marks) target.plateGroup.remove(mark);
+      for (const mark of target.marks) mark.removeFromParent();
       target.marks.length = 0;
       target.hitCount = 0;
-      if (target.kind === 'popper' && target.popperSpring) {
+      if (target.tilt) {
+        target.knocked = false;
+        if (Number.isFinite(target.tilt.health)) target.tilt.health = DUMMY_HEALTH;
+        target.tilt.spring.configure(27, 7, 1);
+        target.tilt.spring.target = 0;
+      } else if (target.kind === 'popper' && target.popperSpring) {
         const wasDown = target.knocked || Math.abs(target.popperSpring.value) > 0.08;
         target.knocked = false;
         target.popperSpring.configure(27, 5.2, 1);

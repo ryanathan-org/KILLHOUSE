@@ -21,9 +21,9 @@ export interface WeaponLag {
  * Chest-mounted bodycam rig.
  *
  * The camera sits lower and slightly right of the eye line, on the sternum.
- * Look input drives the camera through a spring while the torso only starts
+ * Look input turns the camera directly while the torso only starts
  * following once aim drifts outside a circular deadzone. The pistol, mounted
- * inside camera space, inherits the residual deadzone + spring lag so it
+ * inside camera space, inherits the residual deadzone lag so it
  * visibly lags and sways inside the view before the body swings around.
  */
 export class BodycamRig {
@@ -32,8 +32,6 @@ export class BodycamRig {
   // Aim targets and springs.
   private targetYaw = 0;
   private targetPitch = 0;
-  private readonly yawSpring = new Spring(0, 150, 20, 1);
-  private readonly pitchSpring = new Spring(0, 150, 20, 1);
   private readonly bodyYawSpring = new Spring(0, 46, 12, 1);
 
   // Impulse-driven recoil.
@@ -66,8 +64,9 @@ export class BodycamRig {
   adsTime = 1;
   deadzoneRad = MathUtils.degToRad(4.5);
   sensitivity = 0.00205;
+  sensitivityScale = 1;
+  aimSensitivity = 1;
   bobScale = 1;
-  springStiffness = 150;
 
   // Public read-outs for weapon / HUD / post FX.
   bodyYaw = 0;
@@ -112,8 +111,6 @@ export class BodycamRig {
   reset(yaw = 0, pitch = 0): void {
     this.targetYaw = yaw;
     this.targetPitch = pitch;
-    this.yawSpring.snap(yaw);
-    this.pitchSpring.snap(pitch);
     this.bodyYawSpring.snap(yaw);
     this.bodyYaw = yaw;
     this.viewYaw = yaw;
@@ -149,7 +146,7 @@ export class BodycamRig {
   /** Feed raw mouse movement (counts, not radians). */
   applyLook(dx: number, dy: number): void {
     if (dx === 0 && dy === 0) return;
-    const adsScale = (1 - 0.32 * this.adsBlend) / Math.pow(this.adsZoom, 0.85 * MathUtils.clamp(this.adsBlend, 0, 1));
+    const adsScale = (this.sensitivityScale * (1 - 0.32 * this.adsBlend) * MathUtils.lerp(1, this.aimSensitivity, MathUtils.clamp(this.adsBlend, 0, 1))) / Math.pow(this.adsZoom, 0.85 * MathUtils.clamp(this.adsBlend, 0, 1));
     this.lookSensitivityNow = adsScale;
     const factor = this.sensitivity * adsScale;
     this.targetYaw -= dx * factor;
@@ -184,13 +181,6 @@ export class BodycamRig {
     this.trauma = MathUtils.clamp(this.trauma + amount, 0, 1);
   }
 
-  setSpringStiffness(stiffness: number): void {
-    this.springStiffness = MathUtils.clamp(stiffness, 35, 360);
-    const damping = 2 * Math.sqrt(this.springStiffness) * 0.86;
-    this.yawSpring.configure(this.springStiffness, damping, 1);
-    this.pitchSpring.configure(this.springStiffness, damping, 1);
-  }
-
   setDeadzoneDegrees(degrees: number): void {
     this.deadzoneRad = MathUtils.degToRad(MathUtils.clamp(degrees, 0, 14));
   }
@@ -220,10 +210,9 @@ export class BodycamRig {
     this.bodyYawSpring.step(stepDt, desiredBodyYaw);
     this.bodyYaw = this.bodyYawSpring.value;
 
-    this.yawSpring.step(stepDt, this.targetYaw);
-    this.pitchSpring.step(stepDt, this.targetPitch);
-    this.viewYaw = this.yawSpring.value;
-    this.viewPitch = this.pitchSpring.value;
+    // Linear: the view turns exactly as far as the mouse moved, this frame.
+    this.viewYaw = this.targetYaw;
+    this.viewPitch = this.targetPitch;
 
     this.recoilPitch.step(stepDt, 0);
     this.recoilYaw.step(stepDt, 0);
@@ -387,11 +376,9 @@ export class BodycamRig {
    */
   getWeaponLag(): WeaponLag {
     const deadzoneOffset = MathUtils.clamp(this.targetYaw - this.bodyYaw, -this.deadzoneRad, this.deadzoneRad);
-    const yawAimLag = this.targetYaw - this.viewYaw;
-    const pitchLag = this.targetPitch - this.viewPitch;
     return {
-      yaw: MathUtils.clamp(deadzoneOffset * 0.62 + yawAimLag * 0.95, -0.17, 0.17),
-      pitch: MathUtils.clamp(pitchLag * 0.95, -0.12, 0.12),
+      yaw: MathUtils.clamp(deadzoneOffset * 0.62, -0.17, 0.17),
+      pitch: MathUtils.clamp(this.swayY.value * -1.4, -0.12, 0.12),
       roll: MathUtils.clamp((this.targetYaw - this.bodyYaw) * 0.035 + this.swayX.value * 0.5, -0.09, 0.09),
     };
   }

@@ -25,19 +25,30 @@ export interface DummyModel {
 }
 export type DummyModels = Record<DummyName, DummyModel>;
 
+/** The campaign's armed guard; each call of the result is one more body. */
+export async function loadGuard(env: THREE.Texture | null): Promise<() => Body> {
+  const { scene } = await new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}models/dummies/guard.glb`);
+  dress(scene, env);
+  return () => new Body(clone(scene), 'player_hit');
+}
+
+function dress(model: THREE.Object3D, env: THREE.Texture | null): void {
+  model.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || o.name === 'hit') return;
+    o.castShadow = o.receiveShadow = true;
+    o.raycast = () => undefined;
+    const m = o.material as THREE.MeshStandardMaterial;
+    m.envMap = env;
+    m.envMapIntensity = 0.4;
+  });
+}
+
 export async function loadDummies(env: THREE.Texture | null): Promise<DummyModels> {
   const loader = new GLTFLoader();
   const names = Object.keys(DUMMY_SPOTS) as DummyName[];
   const list = await Promise.all(names.map(async (name) => {
     const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/dummies/${name}.glb`);
-    gltf.scene.traverse((o) => {
-      if (!(o instanceof THREE.Mesh) || o.name === 'hit') return;
-      o.castShadow = o.receiveShadow = true;
-      o.raycast = () => undefined;
-      const m = o.material as THREE.MeshStandardMaterial;
-      m.envMap = env;
-      m.envMapIntensity = 0.4;
-    });
+    dress(gltf.scene, env);
     if (gltf.scene.getObjectByName('hips')) {
       const spare = clone(gltf.scene);
       const body = new Body(gltf.scene, 'dummy_hit');

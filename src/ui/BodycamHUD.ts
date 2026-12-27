@@ -103,6 +103,7 @@ const TEMPLATE = /* html */ `
 
       <div class="overlay-actions">
         <button class="overlay-begin" id="overlay-begin" type="button" disabled>Loading</button>
+        <button class="overlay-begin is-second for-ready" id="overlay-campaign" type="button">Campaign</button>
         <button class="overlay-begin is-second for-ready" id="overlay-multi" type="button">Multiplayer</button>
       </div>
       <div class="overlay-more">
@@ -125,7 +126,7 @@ const TEMPLATE = /* html */ `
         <div><kbd>G</kbd><span>Gunsmith</span></div>
         <div><kbd>Q</kbd><kbd>E</kbd><span>Lean</span></div>
         <div><kbd>Shift</kbd><span>Sprint</span></div>
-        <div><kbd>X</kbd><span>Use console or computer</span></div>
+        <div><kbd>X</kbd><span>Use console, computer or objective</span></div>
         <div><kbd>Tab</kbd><span>Scoreboard (multiplayer)</span></div>
         <div><kbd>\`</kbd><span>Settings menu (also H)</span></div>
         <div><kbd>P</kbd><span>Potato mode (low graphics)</span></div>
@@ -145,7 +146,7 @@ export class BodycamHUD {
   onCycleQuality?: () => void;
   onGunsmith?: () => void;
   /** The start card's other buttons. */
-  onMenu?: (what: 'multi' | 'career' | 'settings' | 'menu' | 'end') => void;
+  onMenu?: (what: 'campaign' | 'multi' | 'career' | 'settings' | 'menu' | 'end') => void;
 
   private readonly hud: HTMLElement;
   private readonly overlay: HTMLElement;
@@ -205,7 +206,7 @@ export class BodycamHUD {
     this.note = this.el('overlay-note');
     this.gunsmithButton = this.el<HTMLButtonElement>('overlay-gunsmith');
     this.gunsmithButton.addEventListener('click', () => this.onGunsmith?.());
-    for (const what of ['multi', 'career', 'settings', 'menu', 'end'] as const) this.el(`overlay-${what}`).addEventListener('click', () => this.onMenu?.(what));
+    for (const what of ['campaign', 'multi', 'career', 'settings', 'menu', 'end'] as const) this.el(`overlay-${what}`).addEventListener('click', () => this.onMenu?.(what));
     this.gunEl = this.el('hud-gun');
 
     this.timeEl = this.el('hud-time');
@@ -303,7 +304,7 @@ export class BodycamHUD {
     if (message) this.setText(this.loadMsg, message);
   }
 
-  showReady(beginLabel = 'Single player', sub = 'Live-fire training range'): void {
+  showReady(beginLabel = 'Training', sub = 'Live-fire training range'): void {
     this.showOverlay('ready');
     this.overlayTitle.textContent = 'Killhouse 03';
     this.setText(this.overlaySub, sub);

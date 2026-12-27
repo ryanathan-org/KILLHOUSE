@@ -23,6 +23,10 @@ JOINTS = {
         "hips": (0, 0.88), "spine": (0, 1.0), "chest": (0, 1.15), "neck": (0, 1.38), "head": (0, 1.45), "top": (0, 1.72),
         "armR": (-0.16, 1.32), "foreR": (-0.42, 1.14), "handR": (-0.63, 1.05), "tipR": (-0.74, 0.96),
         "legR": (-0.1, 0.84), "shinR": (-0.185, 0.44), "footR": (-0.26, 0.09), "toeR": (-0.29, 0.02)}),
+    "guard": mirror({
+        "hips": (0, 0.97), "spine": (0, 1.08), "chest": (0, 1.24), "neck": (0, 1.48), "head": (0, 1.545), "top": (0, 1.77),
+        "armR": (-0.185, 1.435), "foreR": (-0.37, 1.2), "handR": (-0.507, 1.005), "tipR": (-0.58, 0.86),
+        "legR": (-0.092, 0.92), "shinR": (-0.12, 0.52), "footR": (-0.14, 0.09), "toeR": (-0.145, 0.02)}),
     "mita": mirror({
         "hips": (0, 0.92), "spine": (0, 1.03), "chest": (0, 1.16), "neck": (0, 1.36), "head": (0, 1.42), "top": (0, 1.68),
         "armR": (-0.135, 1.31), "foreR": (-0.29, 1.11), "handR": (-0.415, 0.965), "tipR": (-0.455, 0.83),
@@ -298,7 +302,7 @@ def rig(name):
     hit.name = "hit"
     for i, o in enumerate(drawn):
         o.name = "skin" if i == 0 else f"skin{i}"
-    bpy.ops.export_scene.gltf(filepath=str(OUT / f"{name}.glb"), export_format="GLB", export_yup=True, export_image_format="WEBP", export_image_quality=84, export_animations=False, export_skins=True)
+    bpy.ops.export_scene.gltf(filepath=str(OUT / f"{name}.glb"), export_format="GLB", export_yup=True, export_image_format="WEBP", export_image_quality=84, export_animations=False, export_skins=True, export_vertex_color="ACTIVE")
     print("RIG", name, len(drawn), {k: tuple(round(c, 2) for c in p) for k, p in at.items() if k in ("hips", "armR", "handL", "shinR", "footL")}, flush=True)
 
 

@@ -83,6 +83,8 @@ export interface BallisticsOptions {
   environment?: THREE.Texture | null;
   onTargetHit?: (result: TargetHitResult, label: string) => void;
   onReset?: () => void;
+  /** Our bullet reached someone; `piece` is the part of the body it met. */
+  onPersonHit?: (id: number, piece: THREE.Object3D) => void;
   onWorldHit?: (surface: ImpactSurface) => void;
   onImpact?: (report: ImpactReport) => void;
 }
@@ -898,7 +900,8 @@ export class Ballistics {
     const dirAtImpact = this.tmpVecC.copy(p.velocity).normalize().clone();
 
     if (hit.object.userData.player !== undefined) {
-      // The room decides the damage; this is the puff off the jacket.
+      // The room or the campaign decides the damage; this is the puff off the jacket.
+      if (!p.owner) this.options.onPersonHit?.(hit.object.userData.player as number, hit.object);
       this.spawnDebris(point, normal, [0x4a4640, 0x6d665c], 8, 0.7);
       this.spawnSmoke(point, normal, 2, 0xa89c88, 0.4, 0.7);
       this.audio.impact('rubber', point);

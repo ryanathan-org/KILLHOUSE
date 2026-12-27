@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cleanCareer, isUnlocked, MatchTally, rankFor } from './career';
+import { cleanCareer, finishMission, isUnlocked, MatchTally, rankFor } from './career';
 
 assert.deepEqual(rankFor(0), { level: 1, title: 'Recruit', into: 0, needed: 300 });
 assert.equal(rankFor(299).level, 1);
@@ -17,4 +17,11 @@ assert.equal(r.xp, 600 + 50 + 100 + 150 + 300);
 assert.equal(c.wins, 1);
 assert.deepEqual(r.unlocked, ['ak47', 'r870']);
 assert.equal(new MatchTally().finish(cleanCareer(null), 1, 2, '').xp, 150, 'no free wins');
+const m = cleanCareer({ missions: { log: 200, bad: 'x' } });
+assert.deepEqual(m.missions, { log: 200 });
+assert.equal(finishMission(m, 'log', 90, 300, 2, 1).xp, 100 + 50 + 15, 'a repeat pays a third');
+assert.equal(m.missions.log, 90);
+assert.equal(finishMission(m, 'log', 120, 300, 0, 0).xp, 100);
+assert.equal(m.missions.log, 90, 'the best time stays');
+assert.equal(finishMission(m, 'broker', 60, 700, 0, 0).xp, 700);
 console.log('career: all passed');

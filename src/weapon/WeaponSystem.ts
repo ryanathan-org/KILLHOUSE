@@ -335,6 +335,10 @@ export class WeaponSystem {
     return GUN_ORDER.flatMap((id) => (id === 'g17' || id === this.gun.id ? [] : [this.builtGun(id, fitted[id]).root]));
   }
 
+  get loudness(): number {
+    return this.stats.loudness;
+  }
+
   get gunId(): GunId {
     return this.gun.id;
   }

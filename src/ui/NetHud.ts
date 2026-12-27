@@ -54,6 +54,14 @@ export class NetHud {
     if (el.textContent !== value) el.textContent = value;
   }
 
+  /** Behind the loading screen: the first red flash took 150 ms to paint in mid-fight. */
+  warm(): void {
+    this.root.hidden = false;
+    this.hurt(0, 100);
+    this.hit(true, true);
+    this.q('.net-hurt').style.opacity = '1';
+  }
+
   hide(): void {
     this.root.hidden = true;
     this.result(null);
@@ -112,7 +120,7 @@ export class NetHud {
   }
 
   /** The end-of-match card under the scoreboard. */
-  result(r: { title: string; career: MatchResult | null } | null): void {
+  result(r: { title: string; career: MatchResult | null; notes?: string[] } | null): void {
     const el = this.q('.net-result');
     el.replaceChildren();
     if (!r) return;
@@ -124,6 +132,7 @@ export class NetHud {
       return n;
     };
     add('h2', r.title);
+    for (const n of r.notes ?? []) add('p', n);
     if (!r.career) return;
     const { lines, xp, after, before, unlocked } = r.career;
     for (const [label, value] of lines) add('p', label).append(Object.assign(document.createElement('b'), { textContent: `+${value}` }));
@@ -134,8 +143,29 @@ export class NetHud {
     if (unlocked.length) add('p', `Unlocked: ${unlocked.map((g) => GUNS[g].name).join(', ')}`, 'is-rank');
   }
 
+  /** The campaign's screen: objective, health and the end card. */
+  mission(f: { top: string; sub: string; hp: number; down: boolean; card: boolean }): void {
+    this.root.hidden = false;
+    this.root.classList.add('is-mission');
+    this.text('.net-top b', f.top);
+    this.text('.net-top span', f.sub);
+    this.q('.net-hp').hidden = false;
+    this.health(f.hp, f.down);
+    if (f.card || performance.now() > this.bannerUntil) this.q('.net-banner').classList.remove('is-on');
+    this.q('.net-board').classList.toggle('is-on', f.card);
+  }
+
+  private health(hp: number, down: boolean): void {
+    this.hurtLevel = Math.max(hp < 40 && !down ? 0.35 : 0, this.hurtLevel * 0.975);
+    this.q('.net-hurt').style.opacity = String(down ? 1 : this.hurtLevel);
+    this.q('.net-hp').classList.toggle('is-low', hp < 40);
+    this.q('.net-hp i').style.width = `${hp}%`;
+    this.text('.net-hp b', String(Math.ceil(hp)));
+  }
+
   update(f: NetFrame): void {
     this.root.hidden = false;
+    this.root.classList.remove('is-mission');
     // One against one shows our score first.
     const [mine, theirs] = [f.players.find((p) => p.id === f.me), f.players.find((p) => p.id !== f.me)];
     const duel = f.rules.mode === 'duel' && mine && theirs;
@@ -143,12 +173,8 @@ export class NetHud {
     const lead = f.players[0];
     this.text('.net-top span', f.phase === 'play' && duel ? `1v1 against ${theirs.name}` : f.phase === 'play' && !lead?.kills ? 'Free for all' : f.phase === 'play' ? `${lead.id === f.me ? 'You lead' : `${lead.name} leads`} with ${lead.kills}` : `Room ${f.code}, ${f.players.length} ${f.players.length === 1 ? 'player' : 'players'}`);
 
-    this.hurtLevel = Math.max(f.hp < 40 && !f.down ? 0.35 : 0, this.hurtLevel * 0.975);
-    this.q('.net-hurt').style.opacity = String(f.down ? 1 : this.hurtLevel);
-    this.q('.net-hp').classList.toggle('is-low', f.hp < 40);
+    this.health(f.hp, !!f.down);
     this.q('.net-hp').hidden = !f.rules.friendly && (f.phase === 'training' || f.phase === 'count');
-    this.q('.net-hp i').style.width = `${f.hp}%`;
-    this.text('.net-hp b', String(Math.round(f.hp)));
 
     if (f.down) this.banner(`Shot by ${f.down.by}`, f.phase === 'over' ? '' : `${f.rules.mode === 'duel' && f.phase === 'play' ? 'Next round' : 'Back'} in ${Math.ceil(f.down.left)}`, 200);
     else if (performance.now() > this.bannerUntil) this.q('.net-banner').classList.remove('is-on');

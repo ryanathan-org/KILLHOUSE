@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Physics } from '../core/Physics';
 import { Breakables } from './Breakables';
+import { buildCompound, COMPOUND_PORTALS, COMPOUND_ZONES } from './Compound';
 import {
   getCinderBlockTextures,
   getConcreteTextures,
@@ -175,6 +176,7 @@ const ZONES: ZoneDef[] = [
   { id: ZONE.WingGear, minX: -29, maxX: -17, minZ: -27, maxZ: -19 },
   { id: ZONE.WingArmory, minX: 17, maxX: 29, minZ: -19, maxZ: -11 },
   { id: ZONE.WingStore, minX: 17, maxX: 29, minZ: -27, maxZ: -19 },
+  ...COMPOUND_ZONES,
 ];
 
 /** Doorway portals: `along: 'x'` is a wall plane z = pos with the opening on
@@ -219,6 +221,7 @@ const PORTALS: PortalDef[] = [
   // Wing partition walls (z = -19)
   { a: ZONE.WingAmmo, b: ZONE.WingGear, along: 'x', pos: -19, min: -24.9, max: -23.3 },
   { a: ZONE.WingArmory, b: ZONE.WingStore, along: 'x', pos: -19, min: 22.9, max: 24.5 },
+  ...COMPOUND_PORTALS,
 ];
 
 export const ZONE_ALL = (1 << ZONES.length) - 1;
@@ -593,8 +596,8 @@ export class KillhouseMap {
   /** Built after batching, so their hit shapes stay out of the merged meshes. */
   private readonly fixtures: (() => void)[] = [];
 
-  private readonly physics: Physics;
-  private readonly mats: Mats;
+  readonly physics: Physics;
+  readonly mats: Mats;
   private readonly glowTex: THREE.CanvasTexture;
   private readonly exitTexture: THREE.CanvasTexture;
   private readonly lamps: LampState[] = [];
@@ -1010,6 +1013,7 @@ export class KillhouseMap {
     this.buildDeepRange();
     this.buildWings();
     this.buildRealismDetails();
+    buildCompound(this, H);
     this.batchStaticGeometry();
   }
 
@@ -1043,7 +1047,7 @@ export class KillhouseMap {
     return geo;
   }
 
-  private addSolid(mesh: THREE.Mesh, surface: Surface, cast = true, receive = true): THREE.Mesh {
+  addSolid(mesh: THREE.Mesh, surface: Surface, cast = true, receive = true): THREE.Mesh {
     mesh.userData.surface = surface;
     mesh.castShadow = cast;
     mesh.receiveShadow = receive;
@@ -1051,7 +1055,7 @@ export class KillhouseMap {
     return mesh;
   }
 
-  private solidBox(
+  solidBox(
     parent: THREE.Object3D,
     surface: Surface,
     w: number,
@@ -1073,7 +1077,7 @@ export class KillhouseMap {
     return this.addSolid(mesh, surface, options.cast ?? true, options.receive ?? true);
   }
 
-  private decoBox(
+  decoBox(
     parent: THREE.Object3D,
     w: number,
     h: number,
@@ -1093,7 +1097,7 @@ export class KillhouseMap {
   }
 
   /** Plain strut between two points (no map, for braces/ladders). */
-  private strut(
+  strut(
     parent: THREE.Object3D,
     a: THREE.Vector3,
     b: THREE.Vector3,
@@ -1110,7 +1114,7 @@ export class KillhouseMap {
     return mesh;
   }
 
-  private addRotatedCollider(x: number, z: number, w: number, d: number, yaw: number, minY: number, maxY: number): THREE.Box3 {
+  addRotatedCollider(x: number, z: number, w: number, d: number, yaw: number, minY: number, maxY: number): THREE.Box3 {
     const c = Math.abs(Math.cos(yaw));
     const s = Math.abs(Math.sin(yaw));
     const hx = (w * c + d * s) / 2;
@@ -1118,7 +1122,7 @@ export class KillhouseMap {
     return this.physics.addBox(x - hx, x + hx, minY, maxY, z - hz, z + hz);
   }
 
-  private hash(a: number, b: number): number {
+  hash(a: number, b: number): number {
     const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
     return v - Math.floor(v);
   }
@@ -1461,7 +1465,7 @@ export class KillhouseMap {
   // Props: crates, barricades, tyres, drums, columns
   // -------------------------------------------------------------------------
 
-  private addCrate(x: number, z: number, w: number, h: number, d: number, yaw: number, baseY = 0, painted = false): void {
+  addCrate(x: number, z: number, w: number, h: number, d: number, yaw: number, baseY = 0, painted = false): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, baseY, z);
@@ -1490,7 +1494,7 @@ export class KillhouseMap {
     root.userData.breakable = this.breakables.add('crate', solid.clone(), solid);
   }
 
-  private addBarricade(x: number, z: number, yaw: number, width = 1.8, height = 1.04): void {
+  addBarricade(x: number, z: number, yaw: number, width = 1.8, height = 1.04): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -1517,7 +1521,7 @@ export class KillhouseMap {
     root.userData.breakable = this.breakables.add('barricade', solid.clone(), solid);
   }
 
-  private addTireStack(x: number, z: number, count: number, seed: number): void {
+  addTireStack(x: number, z: number, count: number, seed: number): void {
     const root = new THREE.Group();
     root.position.set(x, 0, z);
     this.group.add(root);
@@ -1535,7 +1539,7 @@ export class KillhouseMap {
     this.physics.addBox(x - 0.45, x + 0.45, 0, top, z - 0.45, z + 0.45);
   }
 
-  private addDrum(x: number, z: number, color: 'blue' | 'red', yaw = 0): void {
+  addDrum(x: number, z: number, color: 'blue' | 'red', yaw = 0): void {
     const m = this.mats;
     const mat = color === 'blue' ? m.drumBlue : m.drumRed;
     const root = new THREE.Group();
@@ -1561,7 +1565,7 @@ export class KillhouseMap {
     root.userData.breakable = this.breakables.add(color === 'red' ? 'fuelDrum' : 'drum', solid.clone(), solid);
   }
 
-  private addColumn(x: number, z: number): void {
+  addColumn(x: number, z: number): void {
     const m = this.mats;
     this.solidBox(this.group, 'concrete', 0.46, H, 0.46, x, H / 2, z, m.concreteWall, 2.0, { cast: true });
     this.physics.addBox(x - 0.23, x + 0.23, 0, H, z - 0.23, z + 0.23);
@@ -1744,10 +1748,10 @@ export class KillhouseMap {
   // Hanging cage lamps
   // -------------------------------------------------------------------------
 
-  private addLamp(x: number, z: number, color: number, base: number, mode: 0 | 1 | 2, seed: number, sway = 0): void {
+  addLamp(x: number, z: number, color: number, base: number, mode: 0 | 1 | 2, seed: number, sway = 0, y = H): void {
     const m = this.mats;
     const root = new THREE.Group();
-    root.position.set(x, H, z);
+    root.position.set(x, y, z);
     this.group.add(root);
 
     const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.5, 8), m.darkSteel);
@@ -1946,7 +1950,11 @@ export class KillhouseMap {
   // Wall signage
   // -------------------------------------------------------------------------
 
-  private addSignPlane(tex: THREE.CanvasTexture, w: number, h: number, x: number, y: number, z: number, yaw: number): void {
+  addSign(title: string, subtitle: string, accent: string, w: number, h: number, x: number, y: number, z: number, yaw: number): void {
+    this.addSignPlane(createSignTexture(title, subtitle, accent), w, h, x, y, z, yaw);
+  }
+
+  addSignPlane(tex: THREE.CanvasTexture, w: number, h: number, x: number, y: number, z: number, yaw: number): void {
     const mat = new THREE.MeshStandardMaterial({
       map: tex,
       roughness: 0.78,
@@ -2211,7 +2219,7 @@ export class KillhouseMap {
     return this.ammoStencilMat;
   }
 
-  private addAmmoCrate(x: number, z: number, yaw: number, resupply = true): void {
+  addAmmoCrate(x: number, z: number, yaw: number, resupply = true): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -2268,7 +2276,7 @@ export class KillhouseMap {
     this.decoBox(g, 0.045, 0.06, 0.018, 0.07, 0.175, 0.083, m.steel, 0.4);
   }
 
-  private addShelving(x: number, z: number, yaw: number, width: number, seed: number): void {
+  addShelving(x: number, z: number, yaw: number, width: number, seed: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -2303,7 +2311,7 @@ export class KillhouseMap {
     this.addRotatedCollider(x, z, width, depth + 0.04, yaw, 0, h);
   }
 
-  private addLockerBank(x: number, z: number, yaw: number, count: number): void {
+  addLockerBank(x: number, z: number, yaw: number, count: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -2330,7 +2338,7 @@ export class KillhouseMap {
     this.addRotatedCollider(x, z, w + 0.02, d + 0.02, yaw, 0, h);
   }
 
-  private addPallet(x: number, z: number, yaw: number, load: 'ammo' | 'crates' | 'empty'): void {
+  addPallet(x: number, z: number, yaw: number, load: 'ammo' | 'crates' | 'empty'): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -2368,7 +2376,7 @@ export class KillhouseMap {
     this.addRotatedCollider(x, z, 1.08, 1.08, yaw, 0, topY);
   }
 
-  private addWorkbench(x: number, z: number, yaw: number, width: number): void {
+  addWorkbench(x: number, z: number, yaw: number, width: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -2402,7 +2410,7 @@ export class KillhouseMap {
     this.addRotatedCollider(x, z, width, 0.82, yaw, 0, topH + 0.1);
   }
 
-  private addToolChest(x: number, z: number, yaw: number): void {
+  addToolChest(x: number, z: number, yaw: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, 0, z);
@@ -2426,7 +2434,7 @@ export class KillhouseMap {
     this.addRotatedCollider(x, z, 0.66, 0.5, yaw, 0, 1.05);
   }
 
-  private addExtinguisher(x: number, y: number, z: number, yaw: number): void {
+  addExtinguisher(x: number, y: number, z: number, yaw: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, y, z);
@@ -2582,7 +2590,7 @@ export class KillhouseMap {
   }
 
   /** Grey steel distribution panel with conduit running up to the ceiling. */
-  private addBreakerPanel(x: number, y: number, z: number, yaw: number, title: string, subtitle: string): void {
+  addBreakerPanel(x: number, y: number, z: number, yaw: number, title: string, subtitle: string): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, y, z);
@@ -2628,7 +2636,7 @@ export class KillhouseMap {
   }
 
   /** Louvred ventilation grille mounted on a wall. */
-  private addVentGrille(x: number, y: number, z: number, yaw: number, w = 0.82, h = 0.46): void {
+  addVentGrille(x: number, y: number, z: number, yaw: number, w = 0.82, h = 0.46): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, y, z);
@@ -2648,7 +2656,7 @@ export class KillhouseMap {
   }
 
   /** Pinned-paper notice board (range rules, schedules, safety sheets). */
-  private addNoticeBoard(x: number, y: number, z: number, yaw: number): void {
+  addNoticeBoard(x: number, y: number, z: number, yaw: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, y, z);
@@ -2677,7 +2685,7 @@ export class KillhouseMap {
   }
 
   /** Flush cast-iron floor drain grate. */
-  private addFloorDrain(x: number, z: number): void {
+  addFloorDrain(x: number, z: number): void {
     const m = this.mats;
     this.decoBox(this.group, 0.52, 0.012, 0.52, x, 0.006, z, m.darkSteel, 0.5);
     this.decoBox(this.group, 0.42, 0.014, 0.42, x, 0.007, z, m.grilleDark, 0.5);
@@ -2688,7 +2696,7 @@ export class KillhouseMap {
   }
 
   /** Chain hanging from a roof truss, ending in a lifting hook. */
-  private addHangingChain(x: number, z: number, topY: number, links: number, seed: number): void {
+  addHangingChain(x: number, z: number, topY: number, links: number, seed: number): void {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, topY, z);
@@ -3236,7 +3244,7 @@ export class KillhouseMap {
         continue;
       }
       const lamp = this.lamps[owner];
-      light.position.set(lamp.root.position.x, H - 0.78, lamp.root.position.z);
+      light.position.set(lamp.root.position.x, lamp.root.position.y - 0.78, lamp.root.position.z);
       light.color.copy(lamp.color);
       light.intensity = lamp.base * lamp.f * this.lampGain;
     }
@@ -3290,6 +3298,12 @@ export class KillhouseMap {
       }
     }
     return best;
+  }
+
+  /** Is someone standing here in the light of a working lamp? */
+  litAt(x: number, z: number): boolean {
+    const here = zoneMaskAt(x, z);
+    return this.lamps.some((l) => !l.broken && (l.zoneMask & here) !== 0 && Math.hypot(l.root.position.x - x, l.root.position.z - z) < 5);
   }
 
   /** Surface under the player's feet for footstep synthesis. */

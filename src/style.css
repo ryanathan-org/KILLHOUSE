@@ -1101,7 +1101,7 @@ kbd {
 
 .net { position: absolute; inset: 0; z-index: 20; pointer-events: none; font-size: 14px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8); }
 .net[hidden] { display: none; }
-.net-hurt { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 42%, rgba(130, 10, 6, 0.62) 100%); }
+.net-hurt { will-change: opacity; position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 42%, rgba(130, 10, 6, 0.62) 100%); }
 .net-dir { position: absolute; left: 50%; top: 50%; width: 0; height: 0; opacity: 0; transform: rotate(var(--turn, 0)); }
 .net-dir::before { content: ''; position: absolute; left: -46px; top: calc(-1 * min(30vh, 260px)); width: 92px; height: 26px; border-top: 5px solid var(--red); border-radius: 50%; }
 .net-dir.is-on { animation: net-fade 1.4s ease-out; }
@@ -1142,6 +1142,18 @@ kbd {
 .net-board :is(td, th) { padding: 7px 0; text-align: right; font-variant-numeric: tabular-nums; }
 .net-board :is(td, th):first-child { text-align: left; }
 .net-board .is-me { color: var(--amber-hot); font-weight: 700; }
+body:has(.net.is-mission:not([hidden])) .hud-score { display: none; }
+.is-mission .net-board table { display: none; }
+.is-mission .net-top b { font: 600 17px var(--font-ui); }
+.is-mission .net-result:not(:empty) { padding: 0; margin: 0; border: 0; }
+.mission-list { display: grid; gap: 10px; margin: 14px 0 0; padding: 0; list-style: none; }
+.mission-list li { padding: 14px 16px; border: 1px solid var(--line); border-radius: 4px; }
+.mission-list li > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.mission-list b { font-size: 17px; color: var(--ink); }
+.mission-list span { font-size: 12.5px; color: var(--ink-dim); }
+.mission-list p { margin: 6px 0 12px; line-height: 1.5; color: var(--ink-dim); }
+.mission-list .is-shut { color: var(--ink-faint); }
+.mission-list .is-shut :is(b, p) { color: var(--ink-faint); }
 .net-result:not(:empty) { padding-bottom: 14px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
 .net-result h2 { margin: 0 0 10px; font-size: 28px; }
 .net-result p { display: flex; justify-content: space-between; margin: 4px 0; color: var(--ink-dim); }

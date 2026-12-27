@@ -32,6 +32,8 @@ export interface Career {
   kills: number;
   deaths: number;
   headshots: number;
+  /** Campaign missions done, with the best time in seconds. */
+  missions: Record<string, number>;
   /** Newest first. */
   history: MatchRecord[];
 }
@@ -61,6 +63,7 @@ export function cleanCareer(raw: unknown): Career {
   const history = (Array.isArray(r.history) ? r.history : []).filter((m): m is Record<string, unknown> => !!m && typeof m === 'object').slice(0, HISTORY);
   return {
     xp: count(r.xp), matches: count(r.matches), wins: count(r.wins), kills: count(r.kills), deaths: count(r.deaths), headshots: count(r.headshots),
+    missions: Object.fromEntries(Object.entries(r.missions && typeof r.missions === 'object' ? r.missions : {}).filter(([, s]) => count(s) > 0).map(([id, s]) => [id, count(s)])),
     history: history.map((m) => ({ date: typeof m.date === 'string' ? m.date : '', place: count(m.place), players: count(m.players), kills: count(m.kills), deaths: count(m.deaths), xp: count(m.xp) })),
   };
 }
@@ -87,6 +90,28 @@ export interface MatchResult {
   before: Rank;
   after: Rank;
   unlocked: GunId[];
+}
+
+/** A finished campaign mission. Doing one again pays a third of its reward. */
+export function finishMission(c: Career, id: string, seconds: number, reward: number, kills: number, headshots: number): MatchResult {
+  const again = id in c.missions;
+  return pay(c, ([
+    ['Mission complete', again ? Math.round(reward / 3) : reward],
+    [`${kills} ${kills === 1 ? 'guard' : 'guards'} down`, kills * 25],
+    [`${headshots} ${headshots === 1 ? 'headshot' : 'headshots'}`, headshots * 15],
+  ] as [string, number][]).filter(([, xp]) => xp), () => {
+    const time = Math.max(1, Math.round(seconds));
+    c.missions[id] = again ? Math.min(c.missions[id], time) : time;
+  });
+}
+
+function pay(c: Career, lines: [string, number][], write: (xp: number) => void): MatchResult {
+  const xp = lines.reduce((sum, l) => sum + l[1], 0);
+  const before = rankFor(c.xp);
+  c.xp += xp;
+  write(xp);
+  const after = rankFor(c.xp);
+  return { lines, xp, before, after, unlocked: GUN_ORDER.filter((g) => UNLOCK_LEVEL[g] > before.level && UNLOCK_LEVEL[g] <= after.level) };
 }
 
 /** One match as it goes; `finish` writes it into the career. */
@@ -117,16 +142,13 @@ export class MatchTally {
       // Someone who never fought does not win by default.
       ['Victory', place === 1 && this.kills ? XP.win : 0],
     ] as [string, number][]).filter(([, xp]) => xp);
-    const xp = lines.reduce((sum, l) => sum + l[1], 0);
-    const before = rankFor(c.xp);
-    c.xp += xp;
-    c.matches++;
-    c.kills += this.kills;
-    c.deaths += this.deaths;
-    c.headshots += this.headshots;
-    if (place === 1 && this.kills) c.wins++;
-    c.history = [{ date, place, players, kills: this.kills, deaths: this.deaths, xp }, ...c.history].slice(0, HISTORY);
-    const after = rankFor(c.xp);
-    return { lines, xp, before, after, unlocked: GUN_ORDER.filter((g) => UNLOCK_LEVEL[g] > before.level && UNLOCK_LEVEL[g] <= after.level) };
+    return pay(c, lines, (xp) => {
+      c.matches++;
+      c.kills += this.kills;
+      c.deaths += this.deaths;
+      c.headshots += this.headshots;
+      if (place === 1 && this.kills) c.wins++;
+      c.history = [{ date, place, players, kills: this.kills, deaths: this.deaths, xp }, ...c.history].slice(0, HISTORY);
+    });
   }
 }

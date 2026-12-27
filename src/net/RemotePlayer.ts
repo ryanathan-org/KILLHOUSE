@@ -24,6 +24,8 @@ export class RemotePlayer {
   /** Metres walked since the last footstep. */
   stepped = 0;
   speed = 0;
+  /** 0 standing, 1 down behind something. Only the campaign's guards do this. */
+  crouch = 0;
 
   private readonly past: Snapshot[] = [];
   private readonly holder = new THREE.Group();
@@ -208,7 +210,7 @@ export class RemotePlayer {
     // Highest as a leg passes under the body, and over that leg.
     const pass = (this.stride - ground / 2) * Math.PI * 2;
     const { lean } = this;
-    hips.set(0.02 * Math.cos(pass) * go - lean * 0.3, -0.035 - 0.02 * go - 0.02 * sprint + 0.018 * Math.cos(pass * 2) * go - 0.05 * Math.abs(lean), 0);
+    hips.set(0.02 * Math.cos(pass) * go - lean * 0.3, -0.035 - 0.02 * go - 0.02 * sprint + 0.018 * Math.cos(pass * 2) * go - 0.05 * Math.abs(lean) - 0.42 * this.crouch, 0);
     const blade = long ? -0.5 : -0.12;
     const stoop = 0.07 + 0.16 * sprint;
     // The pelvis goes with the legs, the chest stays with the gun. Peeking bends the trunk sideways.
@@ -253,13 +255,15 @@ export class RemotePlayer {
   }
 
   private carry(id: GunId): void {
-    this.gun?.root.removeFromParent();
+    // Kept in place but hidden, so the loading screen draws every gun once.
+    if (this.gun) this.gun.root.visible = false;
     let gun = this.guns.get(id);
     if (!gun) {
       gun = id === 'g17' ? fitPistol(clonePistol(this.pistol), {}, this.pistol.environment) : buildGun(id, {}, this.pistol.environment);
       gun.root.traverse((o) => (o.raycast = () => undefined));
       this.guns.set(id, gun);
     }
+    gun.root.visible = true;
     this.gun = gun;
     this.holder.add(gun.root);
     gun.root.updateMatrix();

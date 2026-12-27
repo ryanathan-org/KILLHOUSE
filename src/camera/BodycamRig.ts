@@ -61,6 +61,9 @@ export class BodycamRig {
   // Tunables.
   baseFov = 96;
   adsFov = 67;
+  /** Sight magnification (1 = no glass) and aim-in time (1 = pistol). */
+  adsZoom = 1;
+  adsTime = 1;
   deadzoneRad = MathUtils.degToRad(4.5);
   sensitivity = 0.00205;
   bobScale = 1;
@@ -146,7 +149,7 @@ export class BodycamRig {
   /** Feed raw mouse movement (counts, not radians). */
   applyLook(dx: number, dy: number): void {
     if (dx === 0 && dy === 0) return;
-    const adsScale = 1 - 0.32 * this.adsBlend;
+    const adsScale = (1 - 0.32 * this.adsBlend) / Math.pow(this.adsZoom, 0.85 * MathUtils.clamp(this.adsBlend, 0, 1));
     this.lookSensitivityNow = adsScale;
     const factor = this.sensitivity * adsScale;
     this.targetYaw -= dx * factor;
@@ -205,7 +208,7 @@ export class BodycamRig {
     const stepDt = Math.min(Math.max(dt, 0.0001), 0.05);
     this.elapsed += stepDt;
 
-    this.adsSpring.step(stepDt, frame.ads);
+    this.adsSpring.step(stepDt / this.adsTime, frame.ads);
     this.adsBlend = MathUtils.clamp(this.adsSpring.value, 0, 1.05);
     this.sprintSpring.step(stepDt, frame.sprinting ? 1 : 0);
     this.sprintBlend = MathUtils.clamp(this.sprintSpring.value, 0, 1.1);
@@ -245,7 +248,8 @@ export class BodycamRig {
 
     // --- Organic breathing sway + decaying recoil trauma shake ---------------
     const aimSteady = MathUtils.clamp(this.adsBlend, 0, 1);
-    const breathAmp = (1 - 0.55 * aimSteady) * (1 - 0.35 * Math.min(1, Math.max(0, this.sprintBlend)));
+    const glass = 1 + (this.adsZoom - 1) * 0.3 * aimSteady;
+    const breathAmp = ((1 - 0.55 * aimSteady) / glass) * (1 - 0.35 * Math.min(1, Math.max(0, this.sprintBlend)));
     const bt = this.elapsed;
     this.breathPitch = (Math.sin(bt * 1.15) * 0.0026 + Math.sin(bt * 2.3 + 0.7) * 0.0009) * breathAmp;
     this.breathYaw = (Math.sin(bt * 0.63 + 1.1) * 0.0019 + Math.sin(bt * 1.71) * 0.0007) * breathAmp;
@@ -365,7 +369,9 @@ export class BodycamRig {
     this.camera.rotation.set(rotationX, rotationY, rotationZ);
 
     // --- Zoom ----------------------------------------------------------------
-    const targetFov = this.baseFov + (this.adsFov - this.baseFov) * MathUtils.clamp(this.adsBlend, 0, 1);
+    // Glass narrows the aimed view optically: an Nx sight divides the tangent.
+    const sightFov = MathUtils.radToDeg(2 * Math.atan(Math.tan(MathUtils.degToRad(this.adsFov) / 2) / this.adsZoom));
+    const targetFov = this.baseFov + (sightFov - this.baseFov) * MathUtils.clamp(this.adsBlend, 0, 1);
     this.fovSpring.step(stepDt, targetFov);
     if (Math.abs(this.camera.fov - this.fovSpring.value) > 0.002) {
       this.camera.fov = this.fovSpring.value;

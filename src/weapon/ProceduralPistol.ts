@@ -289,6 +289,14 @@ const ARM_R_NAMES = {
   wrist: 'Hand_1R_023',
 } as const;
 const ARM_CHAIN_R = [ARM_R_NAMES.shoulder, ARM_R_NAMES.elbow, ARM_R_NAMES.wrist] as const;
+const ARM_CHAIN_L = ['Arm_1L_02', 'Arm_2L_03', 'Hand_1L_04'] as const;
+const ARM_ELBOW_POLE_L = new THREE.Vector3(-0.32, -0.5, 0.05);
+// Support hand wraps: where the fingers point and where the palm faces (gun
+// frame, -Z forward), then curl per joint in radians.
+const SUPPORT_GRIP = {
+  under: { fwd: new THREE.Vector3(0.62, 0.12, -0.78), palm: new THREE.Vector3(0.35, 0.93, 0), curl: [0.55, 0.75, 0.45], thumb: 0.15 },
+  vertical: { fwd: new THREE.Vector3(0.1, 0.05, -1), palm: new THREE.Vector3(1, 0, -0.1), curl: [1.0, 1.25, 0.8], thumb: 0.35 },
+} as const;
 
 // Strong-hand grip wrist target in gun space: the hand follows the gun through
 // sway, ADS, recoil and the reload drop.
@@ -343,17 +351,17 @@ function skinComponent(attr: THREE.BufferAttribute | THREE.InterleavedBufferAttr
 
 /**
  * Both supplied skinned meshes ("Arm" and "Hand") contain a complete left and
- * right limb with zero shared vertices or triangles. Keep only triangles whose
- * three vertices are skinned predominantly to right-side bones, leaving a
- * single right arm / hand in the draw calls.
+ * right limb with zero shared vertices or triangles. Build an index that keeps
+ * only triangles whose three vertices are skinned predominantly to right-side
+ * bones, so one-handed guns draw a single arm. Returns null if not splittable.
  */
-function stripSupportArmGeometry(mesh: THREE.SkinnedMesh): void {
+function strongArmIndex(mesh: THREE.SkinnedMesh): THREE.BufferAttribute | null {
   const geometry = mesh.geometry;
   const index = geometry.getIndex();
   const skinIndex = geometry.getAttribute('skinIndex');
   const skinWeight = geometry.getAttribute('skinWeight');
   const bones = mesh.skeleton?.bones;
-  if (!index || !skinIndex || !skinWeight || !bones) return;
+  if (!index || !skinIndex || !skinWeight || !bones) return null;
 
   const right = new Uint8Array(skinIndex.count);
   for (let v = 0; v < skinIndex.count; v++) {
@@ -380,7 +388,7 @@ function stripSupportArmGeometry(mesh: THREE.SkinnedMesh): void {
     if (right[a] === 1 && right[b] === 1 && right[c] === 1) kept.push(a, b, c);
   }
   const IndexArray = skinIndex.count > 65535 ? Uint32Array : Uint16Array;
-  geometry.setIndex(new THREE.BufferAttribute(new IndexArray(kept), 1));
+  return new THREE.BufferAttribute(new IndexArray(kept), 1);
 }
 
 export class FpsArms {
@@ -390,6 +398,14 @@ export class FpsArms {
   private readonly bones = new Map<string, THREE.Bone>();
   private readonly restQuats = new Map<string, THREE.Quaternion>();
   private readonly fingerBonesR: THREE.Bone[] = [];
+  private readonly limbs: { geometry: THREE.BufferGeometry; strong: THREE.BufferAttribute; both: THREE.BufferAttribute }[] = [];
+  /** The strong arm never moves relative to the gun, so it is solved once. */
+  private strongPosed = false;
+  private supportGrip: 'under' | 'vertical' | null = null;
+  private readonly supportAt = new THREE.Vector3(NaN, NaN, NaN);
+  private readonly supportQuat = new THREE.Quaternion();
+  private readonly supportFwd = new THREE.Vector3();
+  private readonly supportPalm = new THREE.Vector3();
   private readonly tmpA = new THREE.Quaternion();
   private readonly tmpB = new THREE.Quaternion();
   private readonly tmpQw = new THREE.Quaternion();
@@ -414,7 +430,14 @@ export class FpsArms {
         }
       }
       if (o instanceof THREE.Mesh) {
-        if (o instanceof THREE.SkinnedMesh) stripSupportArmGeometry(o);
+        if (o instanceof THREE.SkinnedMesh) {
+          const strong = strongArmIndex(o);
+          const both = o.geometry.getIndex();
+          if (strong && both) {
+            this.limbs.push({ geometry: o.geometry, strong, both });
+            o.geometry.setIndex(strong);
+          }
+        }
         o.frustumCulled = false;
         o.castShadow = false;
         o.receiveShadow = false;
@@ -447,11 +470,70 @@ export class FpsArms {
     this.root.quaternion.copy(quat);
   }
 
-  /** Pose the strong arm onto the grip and wrap its fingers around the frame. */
-  pose(): void {
+  /**
+   * Pose the arms on the gun: the strong hand wraps the grip, and on two-handed
+   * guns the support palm goes to `support` (arm-mount space). Bones are only
+   * re-solved when the support hand has moved.
+   */
+  pose(support: THREE.Vector3 | null = null): void {
+    if (!this.strongPosed) {
+      this.strongPosed = true;
+      this.root.updateWorldMatrix(true, true);
+      this.solveArm(ARM_CHAIN_R, ARM_GRIP_WRIST_R, ARM_ELBOW_POLE_R, ARM_HAND_QUAT_R);
+      this.poseRightFingers();
+    }
+    if (!support || !this.supportGrip || this.supportAt.distanceToSquared(support) < 1e-9) return;
+    this.supportAt.copy(support);
     this.root.updateWorldMatrix(true, true);
-    this.solveArm(ARM_GRIP_WRIST_R, ARM_ELBOW_POLE_R, ARM_HAND_QUAT_R);
-    this.poseRightFingers();
+    const wrist = support.clone().addScaledVector(this.supportFwd, -0.082).addScaledVector(this.supportPalm, -0.03);
+    this.solveArm(ARM_CHAIN_L, wrist, ARM_ELBOW_POLE_L, this.supportQuat);
+  }
+
+  /** Show or hide the support arm and choose how its hand wraps the gun. */
+  setSupportGrip(grip: 'under' | 'vertical' | null): void {
+    if (grip === this.supportGrip) return;
+    this.supportGrip = grip;
+    for (const l of this.limbs) l.geometry.setIndex(grip ? l.both : l.strong);
+    if (!grip) return;
+    this.supportAt.set(NaN, NaN, NaN);
+
+    // Read the open bind-pose hand: finger direction, index-pinky line, palm.
+    const wrist = this.bones.get(ARM_CHAIN_L[2]);
+    const knuckle = [2, 3, 5].map((f) => this.fingerBone('L', f, 1));
+    if (!wrist || knuckle.some((k) => !k)) return;
+    for (const [name, bone] of this.bones) if (armBoneSide(name) === 'L') bone.quaternion.copy(this.restQuats.get(name)!);
+    this.root.updateWorldMatrix(true, true);
+    const w = this.boneRigPoint(wrist, new THREE.Vector3());
+    const [index, middle, pinky] = knuckle.map((k) => this.boneRigPoint(k!, new THREE.Vector3()));
+    const basis = (fwd: THREE.Vector3, across: THREE.Vector3): THREE.Matrix4 => {
+      const f = fwd.clone().normalize();
+      const n = f.clone().cross(across).normalize();
+      return new THREE.Matrix4().makeBasis(f, n.clone().cross(f), n);
+    };
+    const rest = basis(middle.sub(w), index.sub(pinky));
+    const pose = SUPPORT_GRIP[grip];
+    this.supportFwd.copy(pose.fwd).normalize();
+    this.supportPalm.copy(pose.palm).addScaledVector(this.supportFwd, -pose.palm.dot(this.supportFwd)).normalize();
+    const want = basis(this.supportFwd, this.supportPalm.clone().cross(this.supportFwd));
+    const restQuat = new THREE.Quaternion();
+    wrist.getWorldQuaternion(restQuat);
+    restQuat.premultiply(this.root.getWorldQuaternion(new THREE.Quaternion()).invert());
+    this.supportQuat.setFromRotationMatrix(want.multiply(rest.invert())).multiply(restQuat);
+
+    // Finger curl is stored in the bones, so it survives every later solve.
+    this.setRigQuat(wrist, this.supportQuat);
+    this.root.updateMatrixWorld(true);
+    const curlAxis = this.supportFwd.clone().cross(this.supportPalm);
+    for (const finger of [2, 3, 4, 5]) {
+      for (let level = 1; level <= 3; level++) {
+        const bone = this.fingerBone('L', finger, level);
+        if (bone) this.rotateInRigSpace(bone, curlAxis, pose.curl[level - 1]);
+      }
+    }
+    for (let level = 1; level <= 3; level++) {
+      const bone = this.fingerBone('L', 1, level + 1);
+      if (bone) this.rotateInRigSpace(bone, curlAxis, pose.thumb);
+    }
   }
 
   private resetBones(list: readonly THREE.Bone[]): void {
@@ -523,8 +605,8 @@ export class FpsArms {
    * wrist is given `handQuat` (rig frame) so the palm holds the grip. All
    * inputs are in arm-mount space, the space the rig root lives in.
    */
-  private solveArm(target: THREE.Vector3, pole: THREE.Vector3, handQuat: THREE.Quaternion): void {
-    const [shoulderName, elbowName, wristName] = ARM_CHAIN_R;
+  private solveArm(chain: readonly [string, string, string], target: THREE.Vector3, pole: THREE.Vector3, handQuat: THREE.Quaternion): void {
+    const [shoulderName, elbowName, wristName] = chain;
     const shoulder = this.bones.get(shoulderName);
     const elbow = this.bones.get(elbowName);
     const wrist = this.bones.get(wristName);

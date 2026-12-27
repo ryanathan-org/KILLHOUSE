@@ -25,7 +25,7 @@ const GRAVITY = 9.81;
 const DRAG_K = 0.00185;
 const MAX_RANGE = 48;
 const PROJECTILE_LIFE = 0.5;
-const TRACER_POOL = 16;
+const TRACER_POOL = 24;
 const TRACER_LIFE = 0.085;
 const TRACER_ECHO_LIFE = 0.055;
 const IMPACT_LIGHT_POOL = 2;
@@ -632,9 +632,11 @@ export class Ballistics {
   /**
    * Launch a single 9mm projectile from the shooter's eye line (muzzle visuals
    * start at `muzzleWorld`). `spreadRad` is the cone half-angle in radians.
-   * Muzzle flash is immediate; impacts resolve when the pill arrives.
+   * Muzzle flash is immediate; impacts resolve when the pill arrives. `flash`
+   * scales it: near 0 leaves smoke only (suppressed), below 0 draws nothing
+   * (every pellet after the first).
    */
-  fire(origin: THREE.Vector3, direction: THREE.Vector3, muzzleWorld: THREE.Vector3, spreadRad = 0): void {
+  fire(origin: THREE.Vector3, direction: THREE.Vector3, muzzleWorld: THREE.Vector3, spreadRad = 0, flash = 1): void {
     const p = this.projectiles[this.nextProjectile];
     this.nextProjectile = (this.nextProjectile + 1) % this.projectiles.length;
 
@@ -661,8 +663,10 @@ export class Ballistics {
     p.tracerTail.copy(muzzleWorld);
     p.tracer.visible = false;
 
-    this.spawnMuzzleFlash(muzzleWorld, dir);
-    this.shotsFired += 1;
+    if (flash >= 0) {
+      this.spawnMuzzleFlash(muzzleWorld, dir, flash);
+      this.shotsFired += 1;
+    }
   }
 
   /** Eject a spent casing from the slide's ejection port. */
@@ -673,9 +677,13 @@ export class Ballistics {
     this.spawnSmoke(position, this.tmpVecA, 1, 0x8f8e88, 0.22, 0.46, 0.9);
   }
 
-  private spawnMuzzleFlash(muzzleWorld: THREE.Vector3, direction: THREE.Vector3): void {
+  private spawnMuzzleFlash(muzzleWorld: THREE.Vector3, direction: THREE.Vector3, flash: number): void {
     const dir = direction.clone();
-    const scale = 0.86 + Math.random() * 0.42;
+    if (flash < 0.2) {
+      this.spawnMuzzleSmoke(muzzleWorld, dir);
+      return;
+    }
+    const scale = (0.86 + Math.random() * 0.42) * flash;
     this.flashScale = scale;
     this.flashGroup.position.copy(muzzleWorld).addScaledVector(dir, 0.02);
     this.flashGroup.visible = true;
@@ -725,7 +733,11 @@ export class Ballistics {
       this.spawnSpark(muzzleWorld, this.tmpVecC, 0xffb45a, 0.05 + Math.random() * 0.2, 2.8, 2.3);
     }
 
-    // Muzzle smoke: hot fast puff + slower rising cloud.
+    this.spawnMuzzleSmoke(muzzleWorld, dir);
+  }
+
+  /** Hot fast puff plus a slower rising cloud. */
+  private spawnMuzzleSmoke(muzzleWorld: THREE.Vector3, dir: THREE.Vector3): void {
     const smokeDir = dir.clone().multiplyScalar(0.95).addScaledVector(UP, 0.22).normalize();
     this.spawnSmoke(muzzleWorld, smokeDir, 1, 0x8b8a84, 0.2, 0.5, 1.3);
     smokeDir.copy(dir).multiplyScalar(0.4).addScaledVector(UP, 0.55).normalize();
@@ -737,7 +749,8 @@ export class Ballistics {
   // ---------------------------------------------------------------------------
 
   private updateProjectiles(dt: number): void {
-    const stepMax = 1 / 240;
+    // Drop over one 60 Hz step is under 2 mm, so finer steps only cost raycasts.
+    const stepMax = 1 / 60;
     for (const p of this.projectiles) {
       if (p.active) {
         let remaining = dt;

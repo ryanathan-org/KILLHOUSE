@@ -6,8 +6,10 @@ export interface HudFrame {
   ammo: number;
   magazineSize: number;
   reserve: number;
-  flashlightOn: boolean;
-  laserOn: boolean;
+  gunName: string;
+  /** null when the fitted loadout has no light or laser. */
+  flashlightOn: boolean | null;
+  laserOn: boolean | null;
   isReloading: boolean;
   reloadProgress: number;
   stance: AimStance;
@@ -69,6 +71,7 @@ const TEMPLATE = /* html */ `
             <span class="hud-score-value" id="hud-knocked">0/0</span>
           </div>
         </div>
+        <div class="hud-gun" id="hud-gun"></div>
         <div class="hud-ammo" id="hud-ammo">
           <span class="hud-ammo-current" id="hud-ammo-current">17</span>
           <span class="hud-ammo-reserve">/ <span id="hud-ammo-reserve">68</span></span>
@@ -94,7 +97,10 @@ const TEMPLATE = /* html */ `
 
       <div class="overlay-error" id="overlay-error"></div>
 
-      <button class="overlay-begin" id="overlay-begin" type="button" disabled>Loading</button>
+      <div class="overlay-actions">
+        <button class="overlay-begin" id="overlay-begin" type="button" disabled>Loading</button>
+        <button class="overlay-gunsmith" id="overlay-gunsmith" type="button" disabled>Customise guns</button>
+      </div>
 
       <div class="overlay-keys">
         <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>Move</span></div>
@@ -103,6 +109,8 @@ const TEMPLATE = /* html */ `
         <div><kbd>RMB</kbd><span>Aim down sights</span></div>
         <div><kbd>R</kbd><span>Reload</span></div>
         <div><kbd>F</kbd><span>Weapon light / laser</span></div>
+        <div><kbd>1</kbd>-<kbd>5</kbd><span>Switch gun</span></div>
+        <div><kbd>G</kbd><span>Gunsmith</span></div>
         <div><kbd>Q</kbd><kbd>E</kbd><span>Lean</span></div>
         <div><kbd>Shift</kbd><span>Sprint</span></div>
         <div><kbd>X</kbd><span>Reset targets at console</span></div>
@@ -122,6 +130,7 @@ const TEMPLATE = /* html */ `
 export class BodycamHUD {
   onBegin?: () => void;
   onCycleQuality?: () => void;
+  onGunsmith?: () => void;
 
   private readonly hud: HTMLElement;
   private readonly overlay: HTMLElement;
@@ -133,6 +142,8 @@ export class BodycamHUD {
   private readonly loadPct: HTMLElement;
   private readonly beginButton: HTMLButtonElement;
   private readonly note: HTMLElement;
+  private readonly gunsmithButton: HTMLButtonElement;
+  private readonly gunEl: HTMLElement;
 
   private readonly timeEl: HTMLElement;
   private readonly dateEl: HTMLElement;
@@ -177,6 +188,9 @@ export class BodycamHUD {
     this.loadPct = this.el('overlay-load-pct');
     this.beginButton = this.el<HTMLButtonElement>('overlay-begin');
     this.note = this.el('overlay-note');
+    this.gunsmithButton = this.el<HTMLButtonElement>('overlay-gunsmith');
+    this.gunsmithButton.addEventListener('click', () => this.onGunsmith?.());
+    this.gunEl = this.el('hud-gun');
 
     this.timeEl = this.el('hud-time');
     this.dateEl = this.el('hud-date');
@@ -269,6 +283,7 @@ export class BodycamHUD {
     this.overlayTitle.textContent = 'Killhouse 03';
     this.setText(this.overlaySub, sub);
     this.setProgress(1, 'Range ready');
+    this.gunsmithButton.disabled = false;
     this.overlayError.textContent = '';
     this.beginButton.disabled = false;
     this.beginButton.textContent = beginLabel;
@@ -292,6 +307,12 @@ export class BodycamHUD {
     this.overlayError.textContent = message;
     this.beginButton.disabled = true;
     this.beginButton.textContent = 'Unavailable';
+  }
+
+  /** Clear the screen for a full-page panel such as the gunsmith. */
+  hideAll(): void {
+    this.hideOverlay();
+    this.hud.classList.add('is-hidden');
   }
 
   hideOverlay(): void {
@@ -370,10 +391,11 @@ export class BodycamHUD {
     this.ammoEl.classList.toggle('is-empty', dry && !frame.isReloading);
     this.ammoEl.classList.toggle('is-loading', frame.isReloading);
 
-    this.lightChip.classList.toggle('is-on', frame.flashlightOn);
-    this.laserChip.classList.toggle('is-on', frame.laserOn);
-    this.setText(this.lightState, frame.flashlightOn ? 'ON' : 'OFF');
-    this.setText(this.laserState, frame.laserOn ? 'ON' : 'OFF');
+    this.setText(this.gunEl, frame.gunName);
+    this.lightChip.classList.toggle('is-on', frame.flashlightOn === true);
+    this.laserChip.classList.toggle('is-on', frame.laserOn === true);
+    this.setText(this.lightState, frame.flashlightOn === null ? 'NONE' : frame.flashlightOn ? 'ON' : 'OFF');
+    this.setText(this.laserState, frame.laserOn === null ? 'NONE' : frame.laserOn ? 'ON' : 'OFF');
 
     this.setText(this.stanceEl, frame.stance);
     this.stanceEl.dataset.stance = frame.stance;

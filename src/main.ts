@@ -11,6 +11,10 @@ import { WeaponSystem } from './weapon/WeaponSystem';
 import { KillhouseMap } from './world/KillhouseMap';
 import { TargetRange } from './world/Targets';
 import { BodycamHUD, type AimStance } from './ui/BodycamHUD';
+import { Gunsmith } from './ui/Gunsmith';
+import { ScopeView } from './ui/ScopeView';
+import { loadLoadouts, saveLoadouts } from './guns/loadouts';
+import { cleanLoadout, GUN_ORDER, GUNS, type GunId, type Loadout } from './guns/catalog';
 import { DebugPanel, DEFAULT_DEBUG_SETTINGS, type DebugSettings, type QualityPreset } from './ui/DebugPanel';
 
 const QUALITY_KEY = 'killhouse.quality';
@@ -54,6 +58,9 @@ interface GameContext {
   debugPanel: DebugPanel;
   settings: DebugSettings;
   testMode: boolean;
+  gunsmith: Gunsmith;
+  /** Put a gun in hand; without a loadout its saved one is used. */
+  equip(id: GunId, loadout?: Loadout): void;
   popperTotal: number;
   /** Test hook: move the player and snap the look direction. */
   teleport(x: number, z: number, yawRad?: number, pitchRad?: number): void;
@@ -131,6 +138,8 @@ async function main(): Promise<void> {
   let playing = false;
   let lockFallbackTimer = 0;
   let pointerHintShown = false;
+  const loadouts = loadLoadouts();
+  const scopeView = new ScopeView(app);
 
   const debugPanel = new DebugPanel(app, settings, (next) => {
     applySettings(next);
@@ -309,6 +318,22 @@ async function main(): Promise<void> {
     }
   };
 
+  /** Open the gunsmith from play or from the start / pause card. */
+  function openGunsmith(): void {
+    if (!game || game.gunsmith.isOpen) return;
+    const resume = playing;
+    playing = false;
+    if (debugPanel.isOpen) debugPanel.close();
+    hud.hideAll();
+    game.gunsmith.open(game.weapon.gunId, () => {
+      if (!game) return;
+      if (resume) hud.onBegin?.();
+      else hud.showPaused('Loadout saved.', 'Start recording');
+    });
+    if (input.isLocked) input.exitPointerLock();
+  }
+  hud.onGunsmith = openGunsmith;
+
   function startFreeMouseMode(): void {
     if (!game || playing) return;
     input.setUnlockedInput(true);
@@ -412,12 +437,22 @@ async function main(): Promise<void> {
     weapon.onDryFire = () => {
       hud.flashToast('Slide locked — press R to reload', 'warn');
     };
-    weapon.syncLightVisuals();
+    const gunsmith = new Gunsmith(app, renderer, pistol, loadouts, (id) => {
+      saveLoadouts(loadouts, id);
+      weapon.equip(id, loadouts.fitted[id]);
+    });
+    // `?gun=kh4&optic=scope4` overrides the saved loadout for one visit.
+    const askedGun = GUN_ORDER.find((g) => g === query.get('gun'));
+    if (askedGun) weapon.equip(askedGun, cleanLoadout(askedGun, Object.fromEntries(query)));
+    else weapon.equip(loadouts.last, loadouts.fitted[loadouts.last]);
 
     // -----------------------------------------------------------------------
     // Debug / test hooks
     // -----------------------------------------------------------------------
-    const testApi: Pick<GameContext, 'teleport' | 'aimAt' | 'resetTargets' | 'setQuality' | 'getQuality'> = {
+    const testApi: Pick<GameContext, 'teleport' | 'aimAt' | 'resetTargets' | 'setQuality' | 'getQuality' | 'equip'> = {
+      equip(id, loadout) {
+        weapon.equip(id, loadout ?? loadouts.fitted[id]);
+      },
       teleport(x, z, yawRad = 0, pitchRad = 0) {
         physics.setSpawn(x, z);
         rig.reset(yawRad, pitchRad);
@@ -460,6 +495,7 @@ async function main(): Promise<void> {
       debugPanel,
       settings,
       testMode,
+      gunsmith,
       popperTotal,
       ...testApi,
     };
@@ -533,6 +569,12 @@ async function main(): Promise<void> {
       sprinting: physics.sprinting,
     });
 
+    GUN_ORDER.forEach((id, i) => {
+      if (!input.wasPressed(`Digit${i + 1}`) || weapon.gunId === id) return;
+      weapon.equip(id, loadouts.fitted[id]);
+      saveLoadouts(loadouts, id);
+      audio.magInsert();
+    });
     weapon.update(dt, input);
 
     // Physical reset button: X only works beside the console at the entry bay.
@@ -549,7 +591,7 @@ async function main(): Promise<void> {
     }
 
     // Resupply ammo crates scattered through the range: walk up with a
-    // partial reserve to top it back up to 68 rounds.
+    // partial reserve to top it back up.
     ammoCrateCooldown = Math.max(0, ammoCrateCooldown - dt);
     if (ammoCrateCooldown <= 0 && weapon.reserve < weapon.reserveMax) {
       if (map.getNearbyAmmoCrate(physics.position.x, physics.position.z) >= 0) {
@@ -589,6 +631,17 @@ async function main(): Promise<void> {
     fps = 1000 / Math.max(frameMs, 0.001);
     const dt = Math.min(rawDt, 0.05);
 
+    if (g.gunsmith.isOpen) {
+      g.gunsmith.render(rawDt);
+      input.consumeMouseDelta();
+      input.endFrame();
+      return;
+    }
+    if (input.wasPressed('KeyG') && playing) {
+      openGunsmith();
+      input.endFrame();
+      return;
+    }
     if (input.wasPressed('KeyH')) toggleDebugPanel();
     if (input.wasPressed('KeyP')) {
       userSetQuality(quality === 'potato' ? previousQuality : 'potato');
@@ -634,6 +687,7 @@ async function main(): Promise<void> {
     g.ballistics.setVisibilityMask(zoneMask);
 
     g.post.render(playing ? dt : 0, motion, elapsed);
+    scopeView.update(g.weapon.scopeBlend, g.weapon.zoom, g.rig.getWeaponLag());
 
     const w = g.weapon;
     const stance: AimStance = w.isReloading
@@ -648,8 +702,9 @@ async function main(): Promise<void> {
         ammo: w.ammo,
         magazineSize: w.magazineSize,
         reserve: w.reserve,
-        flashlightOn: w.flashlightOn,
-        laserOn: w.laserOn,
+        gunName: GUNS[w.gunId].name,
+        flashlightOn: w.hasLight ? w.flashlightOn : null,
+        laserOn: w.hasLaser ? w.laserOn : null,
         isReloading: w.isReloading,
         reloadProgress: w.reloadFraction,
         stance,

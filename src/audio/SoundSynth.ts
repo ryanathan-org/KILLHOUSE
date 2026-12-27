@@ -275,19 +275,23 @@ export class SoundSynth {
   // -------------------------------------------------------------------------
 
   /** 9mm pistol shot: transient crack, chest thump, slide clack + room tail. */
-  shot(): void {
+  /** `loud` 1 = open muzzle, under 0.5 = suppressed. `pitch` under 1 = bigger gun. */
+  shot(loud = 1, pitch = 1): void {
     if (!this.ctx) return;
     const t = this.now + 0.001;
+    const l = Math.min(1.25, loud);
+    const quiet = loud < 0.5;
+    const body = 1 / pitch;
     // Supersonic / muzzle crack.
-    this.noiseBurst(t, 0.045, { type: 'highpass', freq: 2800, q: 0.7, peak: 1.0, wet: 0.35, attack: 0.0008 });
+    this.noiseBurst(t, 0.045, { type: 'highpass', freq: 2800 * pitch, q: 0.7, peak: quiet ? 0.12 : l, wet: 0.35, attack: 0.0008 });
     // Mid-band powder body.
-    this.noiseBurst(t, 0.15, { type: 'bandpass', freq: 1650, freqEnd: 520, q: 0.62, peak: 0.95, wet: 0.62, attack: 0.001 });
+    this.noiseBurst(t, 0.15 * body, { type: 'bandpass', freq: 1650 * pitch, freqEnd: 520 * pitch, q: 0.62, peak: 0.95 * l, wet: quiet ? 0.25 : 0.62, attack: quiet ? 0.004 : 0.001 });
     // Low-frequency pressure wave.
-    this.tone('sine', 185, 46, 0.19, 1.15, t, 0.36, 0.002, 0.42);
-    this.tone('triangle', 310, 72, 0.085, 0.5, t, 0.3, 0.001, 0.5);
+    this.tone('sine', 185 * pitch, 46 * pitch, 0.19 * body, 1.15 * l, t, 0.36, 0.002, 0.42);
+    this.tone('triangle', 310 * pitch, 72 * pitch, 0.085 * body, 0.5 * l, t, 0.3, 0.001, 0.5);
     // Localized slap from the concrete room.
-    this.noiseBurst(t + 0.012, 0.32, { type: 'bandpass', freq: 720, freqEnd: 290, q: 0.7, peak: 0.36, wet: 0.9, attack: 0.02 });
-    // Slide cycling clack under the report.
+    if (!quiet) this.noiseBurst(t + 0.012, 0.32 * body, { type: 'bandpass', freq: 720 * pitch, freqEnd: 290 * pitch, q: 0.7, peak: 0.36 * l, wet: 0.9, attack: 0.02 });
+    // Action cycling clack under the report.
     this.noiseBurst(t + 0.028, 0.035, { type: 'bandpass', freq: 3100, q: 2.2, peak: 0.26, wet: 0.18, attack: 0.001 });
     this.tone('square', 1400, 720, 0.045, 0.12, t + 0.03, 0.15, 0.001, 0.5);
   }

@@ -908,3 +908,125 @@ kbd {
   .hud-rec-dot,
   .hud-ammo.is-empty .hud-ammo-current { animation: none; }
 }
+
+/* ---------------------------------------------------------------------------
+   Gun name, scope view and gunsmith
+   ------------------------------------------------------------------------ */
+.hud-gun {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-dim);
+}
+
+.overlay-actions { display: flex; gap: 10px; }
+.overlay-actions .overlay-begin { flex: 1; }
+.overlay-gunsmith {
+  padding: 0 18px;
+  font: 600 14px var(--font-ui);
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.overlay-gunsmith:hover:not(:disabled) { border-color: var(--amber); }
+.overlay-gunsmith:disabled { opacity: 0.4; cursor: default; }
+.overlay-gunsmith:focus-visible,
+.gunsmith button:focus-visible { outline: 2px solid var(--amber-hot); outline-offset: 2px; }
+
+.scope {
+  --r: min(43vh, 43vw);
+  position: absolute;
+  inset: 0;
+  display: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+.scope.is-on { display: block; }
+.scope-lens {
+  position: absolute;
+  inset: -30vmax;
+  /* Clear glass, a thin warm-to-cool fringe at the edge, then the dark tube. */
+  background: radial-gradient(
+    circle at center,
+    transparent calc(var(--r) * 0.8),
+    rgba(4, 6, 8, 0.5) calc(var(--r) * 0.93),
+    rgba(120, 70, 40, 0.5) calc(var(--r) * 0.965),
+    rgba(40, 80, 120, 0.55) calc(var(--r) * 0.985),
+    #050607 var(--r),
+    #14171a calc(var(--r) * 1.05),
+    #0a0c0d calc(var(--r) * 1.12),
+    #020303 calc(var(--r) * 1.3)
+  );
+}
+.scope-reticle {
+  position: absolute;
+  left: calc(50% - var(--r));
+  top: calc(50% - var(--r));
+  width: calc(var(--r) * 2);
+  height: calc(var(--r) * 2);
+}
+.scope-reticle path { fill: none; stroke: #050505; vector-effect: non-scaling-stroke; }
+.scope-fine { stroke-width: 1.4px; }
+.scope-post { stroke-width: 5px; }
+.scope-reticle circle { fill: #ff3a28; }
+
+.gunsmith[hidden] { display: none; }
+.gunsmith {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template: auto 1fr auto / 210px 1fr 270px;
+  grid-template-areas: 'head head head' 'guns view parts' 'stats slots slots';
+  gap: 14px 18px;
+  padding: 20px 24px;
+  cursor: grab;
+  touch-action: none;
+}
+.gunsmith:active { cursor: grabbing; }
+.gunsmith header { grid-area: head; display: flex; align-items: baseline; gap: 16px; }
+.gunsmith h2 { margin: 0; font-size: 24px; font-weight: 700; }
+.gunsmith header p { margin: 0 auto 0 0; font-size: 13px; color: var(--ink-dim); }
+.gunsmith button {
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  background: rgba(10, 12, 13, 0.78);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.gunsmith button:hover { border-color: rgba(238, 241, 242, 0.45); }
+.gunsmith button[aria-pressed='true'] { color: #14100a; background: var(--amber); border-color: var(--amber); }
+.gunsmith button span { font-size: 12px; color: var(--ink-dim); }
+.gunsmith button[aria-pressed='true'] span { color: #3a2d17; }
+.gunsmith button b { font-size: 14px; font-weight: 650; }
+.gunsmith kbd { min-width: 0; margin: 0; padding: 0; font: 600 11px var(--font-mono); color: inherit; background: none; border: 0; opacity: 0.6; }
+.gunsmith header button { padding: 8px 14px; font-size: 13px; }
+.gunsmith .gs-done { background: var(--ink); color: #101314; font-weight: 700; }
+.gunsmith nav { grid-area: guns; align-self: center; display: grid; gap: 6px; }
+.gunsmith nav button { display: grid; grid-template-columns: 18px 1fr; padding: 10px 12px; }
+.gunsmith nav kbd { grid-row: 1 / 3; align-self: center; }
+.gs-parts { grid-area: parts; align-self: center; display: grid; gap: 6px; max-height: 100%; overflow-y: auto; }
+.gs-parts button { display: grid; gap: 2px; padding: 9px 12px; }
+.gs-slots { grid-area: slots; align-self: end; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; }
+.gs-slots button { display: grid; gap: 2px; padding: 9px 11px; min-width: 0; }
+.gs-slots b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gs-stats { grid-area: stats; align-self: end; width: 250px; font-size: 12px; }
+.gs-slots { margin-left: 100px; }
+.gs-stats h3 { margin: 0; font-size: 20px; }
+.gs-stats p { margin: 2px 0 10px; color: var(--ink-dim); line-height: 1.4; }
+.gs-bar { display: grid; grid-template-columns: 88px 1fr 26px; align-items: center; gap: 8px; margin-top: 5px; }
+.gs-bar i { height: 5px; background: linear-gradient(90deg, var(--ink) var(--a), var(--d, var(--ink)) var(--a) var(--b), rgba(238, 241, 242, 0.14) var(--b)); }
+.gs-bar .up { --d: var(--green); }
+.gs-bar .down { --d: var(--red); }
+.gs-bar em { font: 600 11px var(--font-mono); text-align: right; }
+.gs-bar em.up { color: var(--green); }
+.gs-bar em.down { color: #ff8a80; }
+
+@media (max-height: 640px), (max-width: 980px) {
+  .gunsmith { grid-template-columns: 160px 1fr 210px; gap: 8px 10px; padding: 10px 12px; }
+  .gunsmith nav button { padding: 6px 9px; }
+  .gs-parts button, .gs-slots button { padding: 6px 8px; }
+  .gs-parts button span { font-size: 11px; }
+}

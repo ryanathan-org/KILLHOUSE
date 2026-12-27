@@ -8,6 +8,8 @@ import type { Ballistics } from './Ballistics';
 import { FpsArms, type PistolAsset } from './ProceduralPistol';
 import { createHotCoreTexture } from '../fx/FxTextures';
 import { LaserSight } from '../fx/LaserSight';
+import { buildGun, fitPistol, rawToRoot, type GunAsset } from '../guns';
+import { GUNS, type GunDef, type GunId, type GunStats, type Loadout } from '../guns/catalog';
 
 // Slide cycling (seconds after the shot breaks). Blowback snaps the slide to
 // the rear, it dwells at the stop, then the recoil spring accelerates it back
@@ -34,7 +36,18 @@ function lerp(a: number, b: number, t: number): number {
 // to a square, centred iron-sight picture.
 const HIP_POS = new THREE.Vector3(0.1306, -0.0373, -0.1659);
 const HIP_ROT = { x: -0.0326, y: 0.2103, z: 0.679 } as const;
-const ADS_POS = new THREE.Vector3(0, -0.0625, -0.205);
+const ADS_Z = -0.205;
+// Two-handed guns: square to the lens, low right, stock beside the chest.
+const LONG_HIP_POS = new THREE.Vector3(0.092, -0.182, -0.2);
+const LONG_HIP_ROT = { x: 0.012, y: 0.062, z: 0.075 } as const;
+const LONG_ADS_Z = -0.185;
+const RAISE_TIME = 0.42;
+
+/** Smooth 0..1 ramp between two times. */
+function ramp(t: number, a: number, b: number): number {
+  const u = clamp01((t - a) / (b - a));
+  return u * u * (3 - 2 * u);
+}
 
 // Reload: the arm lifts the pistol in a short wind-up, drops it straight down
 // out of frame, the old gun is released below the camera, a fresh loaded
@@ -64,8 +77,8 @@ const RELOAD = {
   slideReleaseTime: 0.17,
   slideSettleTime: 0.04,
 } as const;
-// Raw slide travel along the model's bore axis (model units).
-const SLIDE_TRAVEL_RAW = 0.36;
+// Magazine change on two-handed guns, as fractions of the reload time.
+const MAG = { release: 0.17, seated: 0.66, bolt: 0.82 } as const;
 
 /** Reload gun offset: 0 = carry pose, 1 = fully below the lens. */
 function reloadDropAt(t: number): number {
@@ -91,17 +104,18 @@ function reloadDropAt(t: number): number {
 }
 
 /**
- * First-person pistol system: single-hand carry, ADS zoom, semi-auto firing,
- * slide cycling / lock-back, trigger, drop-and-respawn reload, weapon light,
- * laser and all weapon-mounted visuals.
+ * First-person weapon system: carry and ADS pose, semi / full auto / pump
+ * firing, slide cycling and lock-back, trigger, reloads, weapon light, laser
+ * and all weapon-mounted visuals. The active gun is a GunAsset, so every gun
+ * and loadout runs through the same code.
  */
 export class WeaponSystem {
   readonly weaponRoot = new THREE.Group();
   readonly gunPivot = new THREE.Group();
   readonly arms: FpsArms;
 
-  readonly magazineSize = 17;
-  readonly reserveMax = 68;
+  magazineSize = 17;
+  reserveMax = 68;
   ammo = 17;
   reserve = 68;
 
@@ -125,9 +139,17 @@ export class WeaponSystem {
   private readonly audio: SoundSynth;
   private readonly ballistics: Ballistics;
   private readonly pistol: PistolAsset;
+  private gun!: GunAsset;
+  private def!: GunDef;
+  private stats!: GunStats;
+  /** Rounds left in guns that are not in hand. */
+  private readonly carried = new Map<GunId, { ammo: number; reserve: number }>();
+  private raise = 1;
+  private tip = 0;
+  private readonly supportHand = new THREE.Vector3();
+  private readonly magBase = new THREE.Vector3();
   private readonly spotLight: THREE.SpotLight;
   private readonly fillLight: THREE.PointLight;
-  private readonly ejectAnchor = new THREE.Object3D();
   private readonly laser: LaserSight;
   private readonly lensGlow: THREE.Sprite;
   private readonly lensGlowMaterial: THREE.SpriteMaterial;
@@ -148,6 +170,7 @@ export class WeaponSystem {
   private slideLocked = false;
   private ejectedThisCycle = false;
   private reloadRounds = 0;
+  private reloadTotal = 1;
   private burstIndex = 0;
   private lastShotAt = -10;
 
@@ -191,7 +214,6 @@ export class WeaponSystem {
     this.weaponRoot.add(this.gunPivot);
 
     this.arms = arms;
-    this.gunPivot.add(pistol.root);
     // The rigged strong arm rides the weapon root directly: weaponRoot is the
     // single carry transform for gun and arm, so the hand stays welded to the
     // grip through sway, ADS, recoil and the reload drop. The rig root sits at
@@ -199,21 +221,10 @@ export class WeaponSystem {
     this.weaponRoot.add(this.arms.root);
     this.arms.setMount(new THREE.Vector3(), new THREE.Quaternion());
 
-    this.slideBase.copy(pistol.slide.position);
-
-    // Ejection port helper rides the slide itself so brass leaves the real port
-    // just as the slide clears the extractor (raw GLB frame: top-right of the
-    // slide, ~6 cm forward of the chamber face, on the shooter's right).
-    this.ejectAnchor.position.set(-0.15, 1.188, 0.26);
-    pistol.slide.add(this.ejectAnchor);
-
     // --- Weapon-mounted SureFire-style light ---------------------------------
-    const lens = pistol.flashlightLens.position;
     // Moderate candela: enough to read the bay at range, but close walls no
     // longer blow out under the dark-scene auto exposure.
     this.spotLight = new THREE.SpotLight(0xe4efff, 58, 30, 0.46, 0.82, 2);
-    this.spotLight.position.copy(lens);
-    this.spotLight.target.position.set(lens.x, lens.y, lens.z + 80);
     this.spotLight.castShadow = true;
     this.spotLight.shadow.mapSize.set(1024, 1024);
     this.spotLight.shadow.camera.near = 0.14;
@@ -223,8 +234,6 @@ export class WeaponSystem {
     this.spotLight.shadow.radius = 2.2;
     // Deepen the shadow map range slightly so beam edges stay crisp.
     this.spotLight.shadow.camera.updateProjectionMatrix();
-    pistol.root.add(this.spotLight);
-    pistol.root.add(this.spotLight.target);
 
     // Soft camera-side fill so the gloves and slide stay readable in the dark.
     this.fillLight = new THREE.PointLight(0x9db3c8, 0.05, 2.6, 2);
@@ -242,13 +251,79 @@ export class WeaponSystem {
       blending: THREE.AdditiveBlending,
     });
     this.lensGlow = new THREE.Sprite(this.lensGlowMaterial);
-    this.lensGlow.position.set(lens.x, lens.y, lens.z + 0.06);
     this.lensGlow.scale.set(0.06, 0.06, 1);
     this.lensGlow.renderOrder = 7;
-    pistol.root.add(this.lensGlow);
 
     // --- Aiming laser (ribbon beam, projected dot, local spot light) ----------
     this.laser = new LaserSight(scene);
+    this.equip('g17', {});
+    this.raise = 1;
+  }
+
+  /** Put a gun with this loadout in the hands. Rounds left are remembered. */
+  equip(id: GunId, loadout: Loadout): void {
+    const old = this.gun;
+    if (old) {
+      this.carried.set(old.id, { ammo: this.ammo, reserve: this.reserve });
+      this.gunPivot.remove(old.root);
+      old.dispose();
+    }
+    const gun = id === 'g17' ? fitPistol(this.pistol, loadout, this.pistol.environment) : buildGun(id, loadout, this.pistol.environment);
+    this.gun = gun;
+    this.def = GUNS[id];
+    this.stats = gun.stats;
+    this.gunPivot.add(gun.root);
+    this.slideBase.copy(gun.slide.position);
+    this.magBase.copy(gun.magazine.position);
+
+    this.magazineSize = gun.stats.magSize;
+    this.reserveMax = gun.stats.reserve;
+    const kept = this.carried.get(id);
+    this.ammo = Math.min(kept?.ammo ?? this.magazineSize, this.magazineSize);
+    this.reserve = Math.min(kept?.reserve ?? this.reserveMax, this.reserveMax);
+
+    const lens = gun.flashlightLens.position;
+    // Lights ride the weapon root so they stay on while a scope hides the gun.
+    // The beam starts level with the muzzle so it never burns out the barrel.
+    this.spotLight.position.copy(rawToRoot(lens.x, lens.y, Math.max(lens.z, gun.support ? gun.muzzle.position.z : lens.z)));
+    this.spotLight.target.position.copy(rawToRoot(lens.x, lens.y, lens.z + 80));
+    this.lensGlow.position.set(lens.x, lens.y, lens.z + 0.06);
+    this.weaponRoot.add(this.spotLight, this.spotLight.target);
+    gun.root.add(this.lensGlow);
+
+    this.rig.adsZoom = gun.stats.zoom;
+    this.rig.adsTime = gun.stats.aimTime;
+    this.arms.setSupportGrip(gun.support ? (gun.verticalGrip ? 'vertical' : 'under') : null);
+
+    this.isReloading = false;
+    this.reloadProgress = 0;
+    this.slideLocked = this.ammo === 0 && this.def.reloadStyle !== 'shell';
+    this.slideCycleTimer = -1;
+    this.cooldown = RAISE_TIME * 0.8;
+    this.fireBuffer = 0;
+    this.raise = 0;
+    this.syncLightVisuals();
+  }
+
+  get gunId(): GunId {
+    return this.gun.id;
+  }
+
+  get hasLight(): boolean {
+    return this.gun.hasLight;
+  }
+
+  get hasLaser(): boolean {
+    return this.gun.hasLaser;
+  }
+
+  get zoom(): number {
+    return this.stats.zoom;
+  }
+
+  /** 0..1 while looking through magnified glass, else 0. */
+  get scopeBlend(): number {
+    return this.gun.stats.zoom > 1 ? ramp(this.rig.adsBlend, 0.72, 0.92) : 0;
   }
 
   // -------------------------------------------------------------------------
@@ -263,13 +338,14 @@ export class WeaponSystem {
   }
 
   getSpeedScale(adsHeld: boolean): number {
-    if (this.isReloading) return 0.86;
-    if (adsHeld) return 0.64;
-    return 1;
+    const base = this.stats.mobility;
+    if (this.isReloading) return 0.86 * base;
+    if (adsHeld) return 0.64 * base;
+    return base;
   }
 
   get reloadFraction(): number {
-    return this.isReloading ? clamp01(this.reloadTime / RELOAD.duration) : 0;
+    return this.isReloading ? this.reloadProgress : 0;
   }
 
   get canReload(): boolean {
@@ -277,11 +353,10 @@ export class WeaponSystem {
   }
 
   toggleLight(): void {
+    if (!this.gun.hasLight) return;
     this.flashlightOn = !this.flashlightOn;
     this.laserOn = this.flashlightOn;
-    this.spotLight.visible = this.flashlightOn;
-    this.lensGlow.visible = this.flashlightOn;
-    this.laser.setEnabled(this.laserOn && !this.isReloading);
+    this.syncLightVisuals();
     this.audio.flashlightClick();
   }
 
@@ -299,10 +374,9 @@ export class WeaponSystem {
     if (input.wasPressed('KeyR')) this.tryStartReload();
 
     if (this.isReloading) {
-      this.reloadTime += stepDt;
-      this.reloadProgress = clamp01(this.reloadTime / RELOAD.duration);
-      this.processReloadEvents();
+      this.updateReload(stepDt, input);
     }
+    this.raise = Math.min(1, this.raise + stepDt / RAISE_TIME);
 
     this.kickBack.step(stepDt, 0);
     this.kickPitch.step(stepDt, 0);
@@ -313,13 +387,13 @@ export class WeaponSystem {
     this.updateSlideAndTrigger(stepDt);
     // The strong arm is re-solved onto the grip every frame; the whole rig
     // drops and rises with weaponRoot during the reload.
-    this.arms.pose();
+    this.arms.pose(this.gun.support ? this.updateSupportHand() : null);
 
     // Matrices must be current before querying anchors and firing.
     this.camera.updateMatrixWorld(true);
 
-    // Buffered semi-auto trigger.
-    if (input.wasPressed('Mouse0')) this.fireBuffer = 0.14;
+    // Buffered semi-auto trigger; automatic guns keep firing while held.
+    if (input.wasPressed('Mouse0') || (this.def.auto && this.ammo > 0 && input.isMouseDown(0))) this.fireBuffer = 0.14;
     else this.fireBuffer = Math.max(0, this.fireBuffer - stepDt);
 
     if (this.fireBuffer > 0 && this.cooldown <= 0 && !this.isReloading) {
@@ -336,6 +410,10 @@ export class WeaponSystem {
     }
 
     this.updateLaser();
+    // A lit reticle is collimated: only an eye behind the sight can see it.
+    if (this.gun.reticle) this.gun.reticle.visible = this.rig.adsBlend > 0.6;
+    // Behind magnified glass the scope view replaces the gun.
+    this.gunPivot.visible = this.arms.root.visible = this.scopeBlend < 0.6;
   }
 
   // -------------------------------------------------------------------------
@@ -345,19 +423,20 @@ export class WeaponSystem {
   private shoot(): void {
     const origin = this.camera.getWorldPosition(new THREE.Vector3());
     const direction = this.camera.getWorldDirection(new THREE.Vector3());
-    const muzzleWorld = this.pistol.muzzle.getWorldPosition(new THREE.Vector3());
+    const muzzleWorld = this.gun.muzzle.getWorldPosition(new THREE.Vector3());
 
     this.ammo -= 1;
-    this.cooldown = 0.112;
-    this.triggerHold = 0.075;
+    this.cooldown += 60 / this.stats.rpm;
+    this.triggerHold = Math.min(0.075, 30 / this.stats.rpm);
     this.shotsFired += 1;
     this.lastShotStrength = 1.0 + Math.random() * 0.25;
-    this.slideLocked = this.ammo === 0;
+    this.slideLocked = this.ammo === 0 && this.def.reloadStyle !== 'shell';
     this.slideCycleTimer = 0;
     this.ejectedThisCycle = false;
 
     const ads = clamp01(this.rig.adsBlend);
-    const adsK = 1 - 0.26 * ads;
+    const kick = this.stats.recoil;
+    const adsK = (1 - 0.26 * ads) * kick;
     const random = () => Math.random() * 2 - 1;
 
     // Sustained fire walks sideways in a predictable-ish burst pattern while
@@ -375,21 +454,26 @@ export class WeaponSystem {
     this.kickRoll.impulse(random() * 0.46 * adsK);
 
     // Violent camera impulse (upward muzzle climb + burst yaw/roll twist).
-    this.rig.addRecoil(1.95 + Math.random() * 0.34, camYawKick, random() * 1.0 * adsK);
-    this.rig.addPositionJolt(random() * 0.055, 0.032 + Math.random() * 0.018);
+    this.rig.addRecoil((1.95 + Math.random() * 0.34) * kick, camYawKick, random() * 1.0 * adsK);
+    this.rig.addPositionJolt(random() * 0.055 * kick, (0.032 + Math.random() * 0.018) * kick);
 
     // Dispersion: mechanical + shooter movement, tightened on the sights.
     const speedNorm = clamp01(this.physics.groundSpeed / this.physics.walkSpeed);
-    const spreadRad = lerp(0.0011, 0.00035, ads) + 0.00095 * speedNorm * (1 - 0.45 * ads);
-    this.ballistics.fire(origin, direction, muzzleWorld, spreadRad);
-    this.audio.shot();
+    const { pellets, pitch } = this.def;
+    // Shot patterns do not tighten on the sights, bullets do.
+    const base = pellets > 1 ? 0.0011 : lerp(0.0011, 0.00035, ads);
+    const spreadRad = base * this.stats.spread + 0.00095 * speedNorm * (1 - 0.45 * ads);
+    for (let i = 0; i < pellets; i++) {
+      this.ballistics.fire(origin, direction, muzzleWorld, spreadRad, i === 0 ? this.stats.flash : -1);
+    }
+    this.audio.shot(this.stats.loudness, pitch);
     this.onShotFired?.();
   }
 
   /** Called once per shot when the slide clears the ejection port. */
   private ejectCasing(): void {
     this.camera.updateMatrixWorld(true);
-    this.ejectAnchor.getWorldPosition(this.tmpPortPos);
+    this.gun.ejectPort.getWorldPosition(this.tmpPortPos);
     this.tmpPortRight.setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
     this.camera.getWorldDirection(this.tmpPortForward);
     this.ballistics.ejectCasing(this.tmpPortPos, this.tmpPortRight, this.tmpPortForward, 0.92 + Math.random() * 0.2);
@@ -402,6 +486,7 @@ export class WeaponSystem {
   /** Top the reserve back up from an ammo crate. */
   refillReserve(): void {
     this.reserve = this.reserveMax;
+    this.carried.clear();
   }
 
   private tryStartReload(): void {
@@ -412,6 +497,7 @@ export class WeaponSystem {
     // A fresh pistol carries a full magazine; reserve rounds spent are the
     // rounds needed to top the dropped pistol up to capacity.
     this.reloadRounds = Math.min(this.magazineSize - this.ammo, this.reserve);
+    this.reloadTotal = this.reloadRounds;
     this.reloadHidden = false;
     this.reloadSpawned = false;
     this.reloadSlideReleased = false;
@@ -419,12 +505,100 @@ export class WeaponSystem {
     this.triggerHold = 0;
   }
 
+  private updateReload(dt: number, input: InputManager): void {
+    if (this.def.reloadStyle === 'swap') {
+      // The pistol timeline is authored at 1.6 s; bigger magazines stretch it.
+      this.reloadTime += dt * (RELOAD.duration / this.stats.reload);
+      this.reloadProgress = clamp01(this.reloadTime / RELOAD.duration);
+      this.processReloadEvents();
+      return;
+    }
+    this.reloadTime += dt;
+    const u = this.reloadTime / this.stats.reload;
+    if (this.def.reloadStyle === 'shell') {
+      this.reloadProgress = clamp01((this.reloadTotal - this.reloadRounds + Math.min(u, 1)) / this.reloadTotal);
+      if (u < 1) return;
+      this.ammo += 1;
+      this.reserve -= 1;
+      this.reloadRounds -= 1;
+      this.audio.magInsert();
+      // Pulling the trigger stops loading after the shell in hand.
+      if (this.reloadRounds > 0 && !input.isMouseDown(0)) this.reloadTime = 0;
+      else this.endReload();
+      return;
+    }
+    this.reloadProgress = clamp01(u);
+    if (!this.reloadHidden && u >= MAG.release) {
+      this.reloadHidden = true;
+      this.audio.magRelease();
+    }
+    if (!this.reloadSpawned && u >= MAG.seated) {
+      this.reloadSpawned = true;
+      this.ammo += this.reloadRounds;
+      this.reserve -= this.reloadRounds;
+      this.audio.magInsert();
+    }
+    if (!this.reloadSlideReleased && u >= MAG.bolt) {
+      this.reloadSlideReleased = true;
+      if (this.slideLocked) {
+        this.slideLocked = false;
+        this.audio.slideForward();
+      }
+    }
+    if (u >= 1) this.endReload();
+  }
+
+  private endReload(): void {
+    this.isReloading = false;
+    this.reloadProgress = 0;
+    this.gun.magazine.position.copy(this.magBase);
+    this.gun.magazine.visible = this.def.reloadStyle !== 'shell';
+    if (this.def.reloadStyle === 'shell') {
+      // Rack the pump once so the gun reads as ready.
+      this.slideCycleTimer = 0;
+      this.ejectedThisCycle = true;
+    }
+  }
+
+  /**
+   * Support hand target in weapon space. It rides the handguard (or pump) and,
+   * while reloading, carries the magazine or shell.
+   */
+  private updateSupportHand(): THREE.Vector3 {
+    const out = this.supportHand.copy(this.gun.support!);
+    if (this.def.reloadStyle === 'shell') out.z += (this.slideBase.z - this.gun.slide.position.z) * 0.1;
+    if (!this.isReloading) return out;
+    const u = this.reloadTime / this.stats.reload;
+    const mag = this.gun.magazine;
+    if (this.def.reloadStyle === 'shell') {
+      // One cycle per shell: rise from the belt, push forward into the tube.
+      const up = ramp(u, 0, 0.55);
+      const push = ramp(u, 0.6, 0.92);
+      mag.visible = u > 0.08 && push < 1;
+      mag.position.set(this.magBase.x, this.magBase.y - 1.9 * (1 - up), this.magBase.z - 0.5 * (1 - up) + 0.32 * push);
+      const reach = this.tmpV2.copy(this.gun.magHand);
+      reach.y -= 0.19 * (1 - up);
+      reach.z += 0.05 * (1 - up) - 0.032 * push;
+      const first = this.reloadRounds === this.reloadTotal ? ramp(u, 0, 0.3) : 1;
+      return out.lerp(reach, first);
+    }
+    // Pull the magazine down out of frame, bring the fresh one back up.
+    const away = ramp(u, MAG.release, 0.36) * (1 - ramp(u, 0.42, MAG.seated));
+    mag.position.set(this.magBase.x, this.magBase.y - 3.2 * away, this.magBase.z - 0.5 * away);
+    mag.visible = away < 0.97;
+    const onMag = ramp(u, 0, MAG.release) * (1 - ramp(u, 0.74, 0.97));
+    const reach = this.tmpV2.copy(this.gun.magHand);
+    reach.y -= 0.32 * away;
+    reach.z += 0.05 * away;
+    return out.lerp(reach, onMag);
+  }
+
   private processReloadEvents(): void {
     const t = this.reloadTime;
     if (!this.reloadHidden && t >= RELOAD.hideAt) {
       // The old pistol has dropped below the frame with the arm; release it.
       this.reloadHidden = true;
-      this.pistol.root.visible = false;
+      this.gun.root.visible = false;
       this.audio.magRelease();
     }
     if (!this.reloadSpawned && t >= RELOAD.spawnAt) {
@@ -438,9 +612,9 @@ export class WeaponSystem {
       this.slideLocked = false;
       this.slideCycleTimer = -1;
       this.ejectedThisCycle = false;
-      this.pistol.slide.position.z = this.slideBase.z - SLIDE_TRAVEL_RAW;
-      this.pistol.magazine.visible = true;
-      this.pistol.root.visible = true;
+      this.gun.slide.position.z = this.slideBase.z - this.gun.slideTravel;
+      this.gun.magazine.visible = true;
+      this.gun.root.visible = true;
       this.audio.magInsert();
     }
     if (this.reloadSpawned && !this.reloadSlideReleased && t >= RELOAD.slideReleaseAt) {
@@ -453,8 +627,8 @@ export class WeaponSystem {
       this.isReloading = false;
       this.reloadProgress = 0;
       this.reloadTime = RELOAD.duration;
-      this.pistol.root.visible = true;
-      this.pistol.magazine.visible = true;
+      this.gun.root.visible = true;
+      this.gun.magazine.visible = true;
     }
   }
 
@@ -480,32 +654,45 @@ export class WeaponSystem {
     // Reload: wind-up lift, drop out of frame, hold below the lens while the
     // fresh pistol is readied, then the fast-out rise with a small arrival
     // overshoot that settles back onto the carry pose.
-    const drop = this.isReloading ? reloadDropAt(this.reloadTime) : 0;
+    const long = this.gun.support !== null;
+    let drop = this.isReloading && !long ? reloadDropAt(this.reloadTime) : 0;
+    // Drawing a gun rides the same path up from below the lens.
+    drop += (1 - this.raise) ** 3;
+    // Two-handed reloads keep the gun in view, tipped up and canted.
+    const u = this.reloadTime / this.stats.reload;
+    const shell = this.def.reloadStyle === 'shell';
+    const tip = !this.isReloading || !long ? 0 : shell ? (this.reloadRounds === this.reloadTotal ? ramp(u, 0, 0.35) : 1) : ramp(u, 0, 0.16) * (1 - ramp(u, 0.8, 1));
+    this.tip += (tip - this.tip) * (1 - Math.exp(-14 * dt));
+    const hip = long ? LONG_HIP_POS : HIP_POS;
+    const hipRot = long ? LONG_HIP_ROT : HIP_ROT;
+    // The sight line lands on the lens axis whatever optic is fitted.
+    const adsY = -this.gun.sightY;
+    const adsZ = long ? LONG_ADS_Z : ADS_Z;
 
-    const px = lerp(HIP_POS.x, ADS_POS.x, ads) + bobX + 0.03 * sprint + 0.015 * drop;
-    const py = lerp(HIP_POS.y, ADS_POS.y, ads) + bobY - 0.088 * sprint + RELOAD.dropY * drop;
-    const pz = lerp(HIP_POS.z, ADS_POS.z, ads) + this.kickBack.value + 0.036 * sprint + RELOAD.dropZ * drop;
+    const px = lerp(hip.x, 0, ads) + bobX + 0.03 * sprint + 0.015 * drop;
+    const py = lerp(hip.y, adsY, ads) + bobY - (long ? 0.03 : 0.088) * sprint + 0.045 * this.tip + RELOAD.dropY * drop;
+    const pz = lerp(hip.z, adsZ, ads) + this.kickBack.value + 0.036 * sprint + RELOAD.dropZ * drop;
 
     const swayScale = 1 - 0.42 * ads;
     const rx =
-      HIP_ROT.x * carry +
-      sprint * -0.36 +
+      hipRot.x * carry +
+      sprint * (long ? -0.24 : -0.36) +
+      0.24 * this.tip +
       lag.pitch * swayScale +
       this.kickPitch.value * (1 - 0.15 * ads) +
       RELOAD.dropPitch * drop;
-    const ry = HIP_ROT.y * carry + sprint * 0.2 + lag.yaw * swayScale + this.kickYaw.value + RELOAD.dropYaw * drop;
-    const rz = HIP_ROT.z * carry + sprint * 0.25 + lag.roll * swayScale + this.kickRoll.value + RELOAD.dropRoll * drop;
+    const ry = hipRot.y * carry + sprint * (long ? 0.62 : 0.2) + 0.1 * this.tip + lag.yaw * swayScale + this.kickYaw.value + RELOAD.dropYaw * drop;
+    const rz = hipRot.z * carry + sprint * 0.25 + (shell ? 0.5 : -0.34) * this.tip + lag.roll * swayScale + this.kickRoll.value + RELOAD.dropRoll * drop;
 
     this.weaponRoot.position.set(px, py, pz);
     this.weaponRoot.rotation.set(rx, ry, rz);
-    void dt;
   }
 
   private updateSlideAndTrigger(dt: number): void {
     this.triggerSpring.step(dt, this.triggerHold > 0 && !this.isReloading ? 1 : 0);
-    this.pistol.triggerPivot.rotation.x = this.triggerSpring.value * 0.38;
+    this.gun.triggerPivot.rotation.x = this.triggerSpring.value * 0.38;
 
-    if (this.isReloading) {
+    if (this.isReloading && this.def.reloadStyle === 'swap') {
       this.slideCycleTimer = -1;
       const t = this.reloadTime;
       let travel: number;
@@ -528,11 +715,25 @@ export class WeaponSystem {
           travel = s < 1 ? 0.035 * Math.sin(Math.PI * s) * (1 - s) : 0;
         }
       }
-      this.pistol.slide.position.z = this.slideBase.z - travel * SLIDE_TRAVEL_RAW;
+      this.gun.slide.position.z = this.slideBase.z - travel * this.gun.slideTravel;
       return;
     }
 
-    if (this.slideCycleTimer >= 0) {
+    if (this.slideCycleTimer >= 0 && this.def.reloadStyle === 'shell') {
+      // Pump: dwell on the recoil, haul back, throw the hull, drive home.
+      this.slideCycleTimer += dt;
+      const t = this.slideCycleTimer;
+      const travel = ramp(t, 0.16, 0.33) * (1 - ramp(t, 0.37, 0.56));
+      if (!this.ejectedThisCycle && t >= 0.31) {
+        this.ejectedThisCycle = true;
+        this.ejectCasing();
+      }
+      if (t >= 0.56) {
+        this.slideCycleTimer = -1;
+        this.audio.slideForward();
+      }
+      this.gun.slide.position.z = this.slideBase.z - travel * this.gun.slideTravel;
+    } else if (this.slideCycleTimer >= 0) {
       this.slideCycleTimer += dt;
       const t = this.slideCycleTimer;
       let travel: number;
@@ -562,9 +763,9 @@ export class WeaponSystem {
         this.ejectedThisCycle = true;
         this.ejectCasing();
       }
-      this.pistol.slide.position.z = this.slideBase.z - travel * SLIDE_TRAVEL_RAW;
+      this.gun.slide.position.z = this.slideBase.z - travel * this.gun.slideTravel;
     } else {
-      this.pistol.slide.position.z = this.slideBase.z - (this.slideLocked ? SLIDE_TRAVEL_RAW : 0);
+      this.gun.slide.position.z = this.slideBase.z - (this.slideLocked ? this.gun.slideTravel : 0);
     }
   }
 
@@ -575,10 +776,10 @@ export class WeaponSystem {
 
   private updateLaser(): void {
     // No beam/dot while the pistol is dropped or hidden below the frame.
-    const beamOn = this.laserOn && !this.isReloading;
+    const beamOn = this.laserOn && this.gun.hasLaser && !this.isReloading && this.raise >= 1 && this.scopeBlend < 0.5;
     this.laser.setEnabled(beamOn);
     if (beamOn) {
-      const emitter = this.pistol.laserEmitter.getWorldPosition(this.tmpV1);
+      const emitter = this.gun.laserEmitter.getWorldPosition(this.tmpV1);
       const eye = this.camera.getWorldPosition(this.tmpEye);
       const aimDir = this.camera.getWorldDirection(this.tmpV2);
       // The laser is zeroed to the sight line: find what the shooter is aiming
@@ -609,9 +810,10 @@ export class WeaponSystem {
 
   /** Keep laser visuals synced after construction. */
   syncLightVisuals(): void {
-    this.spotLight.visible = this.flashlightOn;
-    this.lensGlow.visible = this.flashlightOn;
-    this.laser.setEnabled(this.laserOn && !this.isReloading);
+    const lit = this.flashlightOn && this.gun.hasLight;
+    this.spotLight.visible = lit;
+    this.lensGlow.visible = lit;
+    this.laser.setEnabled(this.laserOn && this.gun.hasLaser && !this.isReloading);
   }
 
   /**

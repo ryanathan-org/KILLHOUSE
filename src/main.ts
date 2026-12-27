@@ -129,6 +129,11 @@ function qualityPixelRatio(mode: QualityPreset): number {
   return Math.min(dpr, 1.25);
 }
 
+/** Loading steps the game can start without: a stalled one must not hold it up. */
+function atMost(seconds: number, step: Promise<unknown>): Promise<unknown> {
+  return Promise.race([step, new Promise((resolve) => window.setTimeout(resolve, seconds * 1000))]);
+}
+
 function nextFrame(): Promise<void> {
   return new Promise((resolve) => {
     window.requestAnimationFrame(() => resolve());
@@ -714,10 +719,10 @@ async function main(): Promise<void> {
       hud.setProgress(0.94 + (0.05 * i) / warm.length, 'Loading every room');
       await nextFrame();
       applyQuality(warm[i], false, false);
-      await post.precompile();
+      await atMost(6, post.precompile());
       drawEverything(game);
     }
-    await sounds;
+    await atMost(6, sounds);
     scene.remove(...marks);
     rack.forEach((r) => r.removeFromParent());
     post.render(1 / 60, ZERO_MOTION, 0);

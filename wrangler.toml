@@ -1,0 +1,9 @@
+# The website. Rooms live in their own Worker, server/wrangler.toml; deploy that first.
+name = "killhouse"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-10-01"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "KillhouseRoom"
+script_name = "killhouse-rooms"

@@ -9,8 +9,10 @@ import { FpsArms, loadPistol } from './weapon/ProceduralPistol';
 import { Ballistics } from './weapon/Ballistics';
 import { WeaponSystem } from './weapon/WeaponSystem';
 import { KillhouseMap } from './world/KillhouseMap';
+import { SimpleMaterials } from './world/SimpleMaterials';
 import { TargetRange } from './world/Targets';
 import { BodycamHUD, type AimStance } from './ui/BodycamHUD';
+import { buildGun } from './guns';
 import { Gunsmith } from './ui/Gunsmith';
 import { ScopeView } from './ui/ScopeView';
 import { loadLoadouts, saveLoadouts } from './guns/loadouts';
@@ -23,14 +25,24 @@ const QUALITY_LABEL: Record<QualityPreset, string> = { high: 'High', balanced: '
 
 type QualityChoice = Exclude<QualityPreset, 'potato'>;
 
-function loadQuality(): QualityPreset {
+/** Starting preset by graphics chip: shared-memory GPUs begin on Balanced. */
+function guessQuality(renderer: THREE.WebGLRenderer): QualityPreset {
+  const gl = renderer.getContext();
+  const info = gl.getExtension('WEBGL_debug_renderer_info');
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  if (/swiftshader|llvmpipe|basic render/i.test(name)) return 'potato';
+  if (/arc\(?(tm)?\)? ?[ab]\d|radeon (rx|pro)|geforce|nvidia/i.test(name)) return 'high';
+  return /intel|iris|uhd|radeon|vega|mali|adreno|powervr/i.test(name) ? 'balanced' : 'high';
+}
+
+function loadQuality(): QualityPreset | null {
   try {
     const saved = window.localStorage.getItem(QUALITY_KEY);
     if (saved === 'high' || saved === 'balanced' || saved === 'potato') return saved;
   } catch {
     // Storage can be unavailable in private / sandboxed frames.
   }
-  return 'high';
+  return null;
 }
 
 function saveQuality(mode: QualityPreset): void {
@@ -112,12 +124,17 @@ async function main(): Promise<void> {
   // Graphics preset state: restored from the last visit, overridable with
   // P / the HUD chip / the diagnostics panel, and auto-stepped down when the
   // default preset cannot hold a playable frame rate.
-  let quality: QualityPreset = loadQuality();
+  const savedQuality = loadQuality();
+  let quality: QualityPreset = savedQuality ?? 'high';
   let previousQuality: QualityChoice = quality === 'balanced' ? 'balanced' : 'high';
   let qualityLocked = false;
   const autoQuality = { warm: 0, time: 0, frames: 0 };
+  // Dynamic resolution: a share of the preset's pixel ratio, trimmed while
+  // frames run long and restored once they are comfortably short again.
+  const scaler = { value: 1, ceiling: 1, time: 0, frames: 0, good: 0 };
+  const FRAME_BUDGET = 1000 / 52;
   function pixelRatio(): number {
-    return qualityPixelRatio(quality);
+    return qualityPixelRatio(quality) * scaler.value;
   }
 
   const settings: DebugSettings = { ...DEFAULT_DEBUG_SETTINGS };
@@ -138,6 +155,7 @@ async function main(): Promise<void> {
   let playing = false;
   let lockFallbackTimer = 0;
   let pointerHintShown = false;
+  let simpleMaterials: SimpleMaterials | null = null;
   const loadouts = loadLoadouts();
   const scopeView = new ScopeView(app);
 
@@ -164,6 +182,9 @@ async function main(): Promise<void> {
     hud.showError(`WebGL2 could not be initialised in this browser.\n${detail}`);
     return;
   }
+
+  if (!savedQuality) quality = guessQuality(renderer);
+  if (quality !== 'potato') previousQuality = quality;
 
   renderer.setPixelRatio(pixelRatio());
   renderer.setSize(window.innerWidth, window.innerHeight, false);
@@ -209,6 +230,29 @@ async function main(): Promise<void> {
     }
   }
 
+  /** Once a second, move the resolution one step toward the frame budget. */
+  function updateScaler(rawDt: number): void {
+    scaler.time += rawDt;
+    scaler.frames += 1;
+    if (scaler.time < 1) return;
+    const ms = (scaler.time * 1000) / scaler.frames;
+    scaler.time = scaler.frames = 0;
+    const floor = quality === 'potato' ? 0.8 : 0.65;
+    if (ms > FRAME_BUDGET && scaler.value > floor) {
+      // Remember what was too much, so the picture does not pump up and down.
+      scaler.ceiling = scaler.value - 0.05;
+      scaler.value = Math.max(floor, scaler.value - (ms > FRAME_BUDGET * 1.4 ? 0.2 : 0.1));
+      scaler.good = 0;
+      resizeRenderTargets();
+    } else if (ms < FRAME_BUDGET * 0.9 && scaler.value + 0.1 <= scaler.ceiling) {
+      scaler.good += 1;
+      if (scaler.good < 6) return;
+      scaler.good = 0;
+      scaler.value += 0.1;
+      resizeRenderTargets();
+    }
+  }
+
   function qualityToast(mode: QualityPreset): string {
     if (mode === 'potato') return 'Potato mode on — 0.55x resolution, no shadows, no post FX (P to undo)';
     if (mode === 'balanced') return 'Balanced mode — 0.85x resolution, no MSAA, bloom and motion blur off';
@@ -218,19 +262,26 @@ async function main(): Promise<void> {
   function applyQuality(mode: QualityPreset, announce: boolean, persist = true): void {
     quality = mode;
     if (mode !== 'potato') previousQuality = mode;
+    scaler.value = scaler.ceiling = 1;
+    scaler.time = scaler.frames = scaler.good = 0;
     autoQuality.warm = 0;
     autoQuality.time = 0;
     autoQuality.frames = 0;
     if (!game) return;
     const g = game;
     renderer.shadowMap.enabled = mode !== 'potato';
+    // Balanced redraws the weapon-light shadow every second frame.
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
     g.weapon.setQuality(mode);
     g.ballistics.setQuality(mode);
     g.map.setQuality(mode);
     g.targets.setQuality(mode);
+    simpleMaterials?.set(mode === 'potato');
     g.post.setQuality(mode);
     applySettings(g.settings);
     resizeRenderTargets();
+    void g.post.precompile();
     g.hud.setQualityLabel(mode);
     g.debugPanel.setQuality(mode);
     if (persist) saveQuality(mode);
@@ -409,6 +460,7 @@ async function main(): Promise<void> {
       targets.resetSwitchPosition.z - 0.36,
       targets.resetSwitchPosition.z + 0.36,
     );
+    simpleMaterials = new SimpleMaterials(['killhouse_map', 'steel_target_range'].flatMap((n) => scene.getObjectByName(n) ?? []));
     const popperTotal = targets.targets.reduce((count, t) => count + (t.kind === 'popper' ? 1 : 0), 0);
 
     hud.setProgress(0.88, 'Preparing ballistics');
@@ -513,7 +565,13 @@ async function main(): Promise<void> {
 
     hud.setProgress(0.94, 'Calibrating camera');
     await nextFrame();
-    // Warm-up render compiles every material/shader before the overlay lifts.
+    // Every gun shares its materials, so one fully fitted gun warms them all.
+    const sample = buildGun('br12', { optic: 'holo', side: 'combo' }, pistol.environment);
+    const marks = [...ballistics.decalSamples(), targets.markSample()];
+    scene.add(sample.root, ...marks);
+    await post.precompile();
+    scene.remove(sample.root, ...marks);
+    sample.dispose();
     post.render(1 / 60, ZERO_MOTION, 0);
     post.autoExpose.reset(renderer, 1.2);
 
@@ -616,6 +674,7 @@ async function main(): Promise<void> {
   let fps = 60;
   let frameMs = 1000 / 60;
   let lastExposureEv = 1.2;
+  let frameIndex = 0;
 
   function frame(now: number): void {
     window.requestAnimationFrame(frame);
@@ -652,6 +711,7 @@ async function main(): Promise<void> {
     // manual choice (P / HUD chip / diagnostics) locks this off.
     if (playing && document.visibilityState !== 'hidden') {
       autoQuality.warm += rawDt;
+      if (autoQuality.warm > 2) updateScaler(rawDt);
       if (autoQuality.warm > 3 && !qualityLocked && quality !== 'potato') {
         autoQuality.time += rawDt;
         autoQuality.frames += 1;
@@ -686,6 +746,7 @@ async function main(): Promise<void> {
     g.targets.setVisibilityMask(zoneMask);
     g.ballistics.setVisibilityMask(zoneMask);
 
+    renderer.shadowMap.needsUpdate = g.weapon.lightLit && (quality === 'high' || frameIndex++ % 2 === 0);
     g.post.render(playing ? dt : 0, motion, elapsed);
     scopeView.update(g.weapon.scopeBlend, g.weapon.zoom, g.rig.getWeaponLag());
 

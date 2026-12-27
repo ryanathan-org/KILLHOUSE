@@ -2754,7 +2754,8 @@ export class KillhouseMap {
    * Graphics preset hook.
    * - Pooled lamp PointLights: 6 on high, 4 on balanced, 2 in potato mode
    *   (emissive bulbs and glow sprites stay in every mode).
-   * - Potato mode also darkens the room: dimmer hemisphere fill, dimmer lamp
+   * - Potato mode has no auto exposure, so a stronger hemisphere fill keeps the
+   *   room readable. It also uses dimmer lamp
    *   lights and thicker fog so the reduced lighting still reads as a dark
    *   range (all shadows are disabled from main via shadowMap + castShadow).
    */
@@ -2762,8 +2763,8 @@ export class KillhouseMap {
     const potato = mode === 'potato';
     const budget = potato ? 2 : mode === 'balanced' ? 4 : LAMP_LIGHT_POOL;
     this.lampGain = potato ? 0.68 : 1;
-    this.hemiLight.intensity = potato ? 0.032 : 0.07;
-    this.fogRef.density = potato ? 0.052 : 0.037;
+    this.hemiLight.intensity = potato ? 0.55 : 0.07;
+    this.fogRef.density = potato ? 0.045 : 0.037;
     if (budget !== this.lampBudget) {
       this.lampBudget = budget;
       for (let s = 0; s < this.lampPool.length; s++) {

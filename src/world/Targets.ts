@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { batchSiblings } from '../core/batch';
 import { Spring } from '../core/Spring';
 import { zoneMaskAt } from './KillhouseMap';
 import type { TargetPingKind } from '../audio/SoundSynth';
@@ -515,6 +516,7 @@ export class TargetRange {
       pitchScale: spec.kind === 'gong' ? THREE.MathUtils.clamp(0.235 / spec.size, 0.82, 1.2) : 1 + (id % 5) * 0.035 - 0.06,
       zoneMask: zoneMaskAt(spec.x, spec.z),
     };
+    batchSiblings(root);
     this.targetsById.set(id, runtime);
     return runtime;
   }
@@ -673,14 +675,19 @@ export class TargetRange {
     return false;
   }
 
+  /** The lead splash mark, for building its shader at boot. */
+  markSample(): THREE.Mesh {
+    return new THREE.Mesh(this.splashGeometry, this.leadMaterial);
+  }
+
   /** Objects handed to the Ballistics raycaster (plus world solids). */
   getHitMeshes(): THREE.Object3D[] {
     return [...this.targets.map((t) => t.plateGroup), this.buttonMesh];
   }
 
-  /** Potato mode hides the console's green glow light; the emissive LEDs stay. */
+  /** Only High pays for the console's green glow light; the emissive LEDs stay. */
   setQuality(mode: 'high' | 'balanced' | 'potato'): void {
-    this.resetLight.visible = mode !== 'potato';
+    this.resetLight.visible = mode === 'high';
   }
 
   /** Register a steel impact: splatter, physical reaction + audio metadata. */

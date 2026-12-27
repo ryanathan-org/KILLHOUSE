@@ -4,7 +4,7 @@ import { Spring } from '../core/Spring';
 import type { InputManager } from '../core/InputManager';
 import type { Physics } from '../core/Physics';
 import type { SoundSynth } from '../audio/SoundSynth';
-import type { Ballistics } from './Ballistics';
+import type { Ballistics, ProbeHit } from './Ballistics';
 import { FpsArms, type PistolAsset } from './ProceduralPistol';
 import { createHotCoreTexture } from '../fx/FxTextures';
 import { LaserSight } from '../fx/LaserSight';
@@ -42,6 +42,7 @@ const LONG_HIP_POS = new THREE.Vector3(0.092, -0.182, -0.2);
 const LONG_HIP_ROT = { x: 0.012, y: 0.062, z: 0.075 } as const;
 const LONG_ADS_Z = -0.185;
 const RAISE_TIME = 0.42;
+const WEAPON_LIGHT = 58;
 
 /** Smooth 0..1 ramp between two times. */
 function ramp(t: number, a: number, b: number): number {
@@ -145,6 +146,11 @@ export class WeaponSystem {
   /** Rounds left in guns that are not in hand. */
   private readonly carried = new Map<GunId, { ammo: number; reserve: number }>();
   private raise = 1;
+  /** Frames between laser raycasts; the dot is extrapolated in between. */
+  private probeEvery = 1;
+  private probeTick = 0;
+  private aimDistance = 32;
+  private laserHit: ProbeHit | null = null;
   private tip = 0;
   private readonly supportHand = new THREE.Vector3();
   private readonly magBase = new THREE.Vector3();
@@ -224,7 +230,7 @@ export class WeaponSystem {
     // --- Weapon-mounted SureFire-style light ---------------------------------
     // Moderate candela: enough to read the bay at range, but close walls no
     // longer blow out under the dark-scene auto exposure.
-    this.spotLight = new THREE.SpotLight(0xe4efff, 58, 30, 0.46, 0.82, 2);
+    this.spotLight = new THREE.SpotLight(0xe4efff, WEAPON_LIGHT, 30, 0.46, 0.82, 2);
     this.spotLight.castShadow = true;
     this.spotLight.shadow.mapSize.set(1024, 1024);
     this.spotLight.shadow.camera.near = 0.14;
@@ -311,6 +317,11 @@ export class WeaponSystem {
 
   get hasLight(): boolean {
     return this.gun.hasLight;
+  }
+
+  /** True while the weapon light needs its shadow map. */
+  get lightLit(): boolean {
+    return this.spotLight.intensity > 0;
   }
 
   get hasLaser(): boolean {
@@ -784,14 +795,18 @@ export class WeaponSystem {
       const aimDir = this.camera.getWorldDirection(this.tmpV2);
       // The laser is zeroed to the sight line: find what the shooter is aiming
       // at along the eye ray, then fire the beam from the accessory to it.
-      const eyeHit = this.ballistics.probe(eye, aimDir, 46);
-      if (eyeHit) this.tmpAimPoint.copy(eyeHit.point);
-      else this.tmpAimPoint.copy(eye).addScaledVector(aimDir, 32);
+      const probing = this.probeTick++ % this.probeEvery === 0;
+      if (probing) {
+        const eyeHit = this.ballistics.probe(eye, aimDir, 46);
+        this.aimDistance = eyeHit ? eyeHit.point.distanceTo(eye) : 32;
+      }
+      this.tmpAimPoint.copy(eye).addScaledVector(aimDir, this.aimDistance);
       this.tmpLaserDir.copy(this.tmpAimPoint).sub(emitter);
       if (this.tmpLaserDir.lengthSq() < 1e-4) this.tmpLaserDir.copy(aimDir);
       this.tmpLaserDir.normalize();
-      const hit = this.ballistics.probe(emitter, this.tmpLaserDir, 34);
-      this.laser.update({ camera: this.camera, elapsed: this.elapsed }, emitter, this.tmpLaserDir, hit);
+      if (probing) this.laserHit = this.ballistics.probe(emitter, this.tmpLaserDir, 34);
+      else this.laserHit?.point.copy(this.tmpAimPoint);
+      this.laser.update({ camera: this.camera, elapsed: this.elapsed }, emitter, this.tmpLaserDir, this.laserHit);
     }
 
     // Weapon light: gentle lens bloom breathing at the Olight bezel.
@@ -811,7 +826,8 @@ export class WeaponSystem {
   /** Keep laser visuals synced after construction. */
   syncLightVisuals(): void {
     const lit = this.flashlightOn && this.gun.hasLight;
-    this.spotLight.visible = lit;
+    // Dim rather than hide: changing the light count recompiles every shader.
+    this.spotLight.intensity = lit ? WEAPON_LIGHT : 0;
     this.lensGlow.visible = lit;
     this.laser.setEnabled(this.laserOn && this.gun.hasLaser && !this.isReloading);
   }
@@ -835,7 +851,8 @@ export class WeaponSystem {
       this.spotLight.shadow.camera.far = mode === 'high' ? 24 : 17;
       this.spotLight.shadow.camera.updateProjectionMatrix();
     }
-    this.fillLight.visible = mode !== 'potato';
+    this.fillLight.visible = mode === 'high';
+    this.probeEvery = mode === 'high' ? 1 : mode === 'balanced' ? 2 : 3;
     this.laser.setQuality(mode);
   }
 }

@@ -554,6 +554,17 @@ export class PostProcessing {
     return this.quality;
   }
 
+  /**
+   * Build every shader the scene can need, hidden effects included, so the
+   * first shot or reload does not stall. Programs depend on the output target.
+   */
+  async precompile(): Promise<void> {
+    this.renderer.setRenderTarget(this.quality === 'potato' ? null : this.composer.renderTarget1);
+    const done = this.renderer.compileAsync(this.scene, this.camera);
+    this.renderer.setRenderTarget(null);
+    await done;
+  }
+
   /** Resize the composer in CSS pixels; the composer multiplies by pixelRatio. */
   setSize(cssWidth: number, cssHeight: number, pixelRatio: number): void {
     const w = Math.max(1, Math.round(cssWidth));
@@ -580,7 +591,8 @@ export class PostProcessing {
     // --- Potato mode: bypass the composer and draw straight to the canvas ---
     if (this.quality === 'potato') {
       const bias = Math.min(3, Math.max(-3, p.exposureBias));
-      this.renderer.toneMappingExposure = 0.9 * Math.pow(2, bias);
+      // Fixed gain standing in for the auto exposure of the full pipeline.
+      this.renderer.toneMappingExposure = 2.1 * Math.pow(2, bias);
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.scene, this.camera);
       return;

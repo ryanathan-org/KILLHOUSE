@@ -103,9 +103,9 @@ export class LaserSight {
 
   /** Potato mode drops the red spill light; beam + dot stay, slightly bolder so they survive 0.55x rendering. */
   setQuality(mode: 'high' | 'balanced' | 'potato'): void {
-    this.light.visible = mode !== 'potato';
+    this.light.visible = mode === 'high';
     this.lowRes = mode === 'potato';
-    if (mode === 'potato') this.light.intensity = 0;
+    if (mode !== 'high') this.light.intensity = 0;
   }
 
   /**

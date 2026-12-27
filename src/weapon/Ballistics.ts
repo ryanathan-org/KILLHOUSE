@@ -562,10 +562,11 @@ export class Ballistics {
     this.quality = mode;
     const lights = mode !== 'potato';
     this.flashLight.visible = lights;
-    for (const entry of this.impactLights) entry.light.visible = lights;
-    if (!lights) {
-      this.flashLight.intensity = 0;
-      for (const entry of this.impactLights) entry.light.intensity = 0;
+    if (!lights) this.flashLight.intensity = 0;
+    // Every light costs each lit pixel all the time, so impact glow is High only.
+    for (const entry of this.impactLights) {
+      entry.light.visible = mode === 'high';
+      if (mode !== 'high') entry.light.intensity = 0;
     }
   }
 
@@ -978,6 +979,11 @@ export class Ballistics {
   // ---------------------------------------------------------------------------
   // Impact pool helpers
   // ---------------------------------------------------------------------------
+
+  /** One mesh per bullet-hole material, for building shaders at boot. */
+  decalSamples(): THREE.Mesh[] {
+    return Object.values(this.decalMaterials).flat().map((m) => new THREE.Mesh(this.decalGeometry, m));
+  }
 
   private addDecal(point: THREE.Vector3, normal: THREE.Vector3, surface: ImpactSurface): void {
     const assets = this.decalAssets[surface];

@@ -28,6 +28,12 @@ export interface GunAsset {
   /** Support hand targets in weapon-root metres; null for one-handed guns. */
   support: THREE.Vector3 | null;
   magHand: THREE.Vector3;
+  /** Where the support hand closes the action after an empty reload (two-handed guns). */
+  boltHand: THREE.Vector3;
+  /** Magazine well, raw units: fresh magazines rock in about this point. */
+  magWell: THREE.Vector3;
+  /** How far the magazine slides back per unit it drops. */
+  magRake: number;
   verticalGrip: boolean;
   dispose(): void;
 }
@@ -186,6 +192,7 @@ export function buildGun(id: Exclude<GunId, 'g17'>, loadout: Loadout, env: THREE
     sightY: rawToRoot(0, sightY, 0).y,
     reticle, hasLight: !!loadout.side, hasLaser: loadout.side === 'combo',
     support: hold, magHand: rawToRoot(...parts.magHand), verticalGrip: vertical,
+    boltHand: rawToRoot(...parts.boltHand), magWell: new THREE.Vector3(0, 0.8, parts.magHand[2]), magRake: 0.1,
     dispose: () => disposeGeometry(root),
   };
 }
@@ -226,17 +233,18 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
     muzzlePos.z += d.length;
     add(d.group);
   }
+  pistol.magazine.geometry.computeBoundingBox();
+  const box = pistol.magazine.geometry.boundingBox!.clone().applyMatrix4(pistol.magazine.matrix);
   if (loadout.magazine) {
     const p = new PartBuilder();
     p.box('black', [0.23, 0.5, 0.44], [0, -0.08, -0.02], undefined, 0.035);
     p.box('black', [0.26, 0.07, 0.49], [0, -0.34, -0.02], undefined, 0.03);
     const g = p.build(mats, 'pistol_extmag');
-    pistol.magazine.geometry.computeBoundingBox();
-    const box = pistol.magazine.geometry.boundingBox!.clone().applyMatrix4(pistol.magazine.matrix);
     // The grip rakes back, so the base plate sits behind the magazine's middle.
     g.position.set(0, box.min.y, box.min.z + 0.27);
     g.rotation.x = PISTOL.magTilt;
     add(g);
+    pistol.magazine.attach(g);
   }
   const muzzle = anchor(root, 'fitted_muzzle', muzzlePos.x, muzzlePos.y, muzzlePos.z);
   // Raw GLB frame: top right of the slide, about 6 cm ahead of the chamber face.
@@ -248,7 +256,9 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
     id: 'g17', loadout, stats: resolveStats('g17', loadout), root,
     slide: pistol.slide, slideTravel: 0.36, magazine: pistol.magazine, triggerPivot: pistol.triggerPivot,
     muzzle, flashlightLens: pistol.flashlightLens, laserEmitter: pistol.laserEmitter, ejectPort,
-    sightY, reticle, hasLight: true, hasLaser: true, support: null, magHand: new THREE.Vector3(), verticalGrip: false,
+    sightY, reticle, hasLight: true, hasLaser: true, support: null, verticalGrip: false,
+    magHand: rawToRoot(0, box.min.y + 0.1, box.min.z + 0.27), boltHand: new THREE.Vector3(),
+    magWell: new THREE.Vector3(0, box.max.y, box.max.z - 0.2), magRake: Math.tan(PISTOL.magTilt),
     dispose: () => {
       for (const e of extras) {
         e.parent?.remove(e);

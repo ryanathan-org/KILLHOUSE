@@ -275,11 +275,32 @@ async function main(): Promise<void> {
     g.post.setQuality(mode);
     applySettings(g.settings);
     resizeRenderTargets();
-    void g.post.precompile();
+    g.post.compile();
     g.hud.setQualityLabel(mode);
     g.debugPanel.setQuality(mode);
     if (persist) saveQuality(mode);
     if (announce) g.hud.flashToast(qualityToast(mode), 'info');
+  }
+
+  /**
+   * Draw the whole map once, including rooms out of view, so every texture,
+   * mesh and shader reaches the GPU now instead of at the first doorway.
+   */
+  function drawEverything(g: GameContext): void {
+    const saved: Array<[THREE.Object3D, boolean, boolean]> = [];
+    g.scene.traverse((o) => {
+      if (o instanceof THREE.Light) return;
+      saved.push([o, o.visible, o.frustumCulled]);
+      o.visible = true;
+      o.frustumCulled = false;
+    });
+    renderer.shadowMap.needsUpdate = true;
+    g.post.render(1 / 60, ZERO_MOTION, 0);
+    renderer.getContext().finish();
+    for (const [o, visible, culled] of saved) {
+      o.visible = visible;
+      o.frustumCulled = culled;
+    }
   }
 
   function userSetQuality(mode: QualityPreset): void {
@@ -416,6 +437,7 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------------
     // Load the supplied G17 GLB (with progress on the boot overlay)
     // -----------------------------------------------------------------------
+    const sounds = audio.preload();
     hud.setProgress(0.03, 'Loading pistol');
     const pistol = await loadPistol(renderer, (fraction) => {
       hud.setProgress(0.03 + Math.min(1, Math.max(0, fraction)) * 0.42, 'Loading pistol');
@@ -570,7 +592,19 @@ async function main(): Promise<void> {
     const sample = buildGun('br12', { optic: 'holo', side: 'combo' }, pistol.environment);
     const marks = [...ballistics.decalSamples(), targets.markSample()];
     scene.add(sample.root, ...marks);
-    await post.precompile();
+    // Low frame rates step the preset down during play, so the lower presets
+    // are made ready too. The chosen one goes last and stays active.
+    const chosen = quality;
+    const presets: QualityPreset[] = ['high', 'balanced', 'potato'];
+    const warm = [...presets.slice(presets.indexOf(chosen) + 1), chosen];
+    for (let i = 0; i < warm.length; i++) {
+      hud.setProgress(0.94 + (0.05 * i) / warm.length, 'Loading every room');
+      await nextFrame();
+      applyQuality(warm[i], false, false);
+      await post.precompile();
+      drawEverything(game);
+    }
+    await sounds;
     scene.remove(sample.root, ...marks);
     sample.dispose();
     post.render(1 / 60, ZERO_MOTION, 0);

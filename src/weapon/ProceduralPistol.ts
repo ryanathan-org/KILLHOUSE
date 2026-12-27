@@ -296,14 +296,26 @@ const ARM_ELBOW_POLE_L = new THREE.Vector3(-0.32, -0.5, 0.05);
 const SUPPORT_GRIP = {
   under: { fwd: new THREE.Vector3(0.62, 0.12, -0.78), palm: new THREE.Vector3(0.35, 0.93, 0), curl: [0.55, 0.75, 0.45], thumb: new THREE.Vector3(0.1, 0.25, -1) },
   vertical: { fwd: new THREE.Vector3(0.1, 0.05, -1), palm: new THREE.Vector3(1, 0, -0.1), curl: [1.0, 1.25, 0.8], thumb: new THREE.Vector3(0.75, 0.1, -0.6) },
+  // Reload holds: round a magazine, palm flat on the receiver.
+  mag: { fwd: new THREE.Vector3(0.35, 0.3, -0.85), palm: new THREE.Vector3(0.95, 0.25, 0.2), curl: [0.75, 1.0, 0.6], thumb: new THREE.Vector3(0.3, 0.75, -0.5) },
+  slap: { fwd: new THREE.Vector3(0.05, 0.75, -0.65), palm: new THREE.Vector3(1, -0.1, 0.05), curl: [0.12, 0.22, 0.18], thumb: new THREE.Vector3(0.1, 0.95, 0.2) },
 } as const;
+export type SupportGrip = keyof typeof SUPPORT_GRIP;
+interface GripPose {
+  quat: THREE.Quaternion;
+  fwd: THREE.Vector3;
+  palm: THREE.Vector3;
+  fingers: Array<{ bone: THREE.Bone; quat: THREE.Quaternion }>;
+}
 
 // Strong-hand grip wrist target in gun space: the hand follows the gun through
 // sway, ADS, recoil and the reload drop.
 const ARM_GRIP_WRIST_R = new THREE.Vector3(0.012, -0.026, 0.09);
-// Elbow pole point in gun space: the elbow bends down-right so the forearm
-// rises into frame from the bottom-right corner.
-const ARM_ELBOW_POLE_R = new THREE.Vector3(0.205, -0.345, 0.165);
+// The strong shoulder is moved back from the rig's own spot, which is too close
+// to the grip and folds the wrist: the forearm has to run back behind the gun.
+const ARM_SHOULDER_R = new THREE.Vector3(0.11, -0.17, 0.64);
+// Elbow pole point in gun space: the elbow hangs down-right behind the grip.
+const ARM_ELBOW_POLE_R = new THREE.Vector3(0.1, -0.35, 0.33);
 // Strong palm orientation rolled -0.40 rad onto the right grip panel so the
 // knuckles line up with the grip and the index finger lines up with the trigger.
 const ARM_HAND_QUAT_R = new THREE.Quaternion(0.01748, 0.71092, -0.66287, 0.23429).normalize();
@@ -401,7 +413,9 @@ export class FpsArms {
   private readonly limbs: { geometry: THREE.BufferGeometry; strong: THREE.BufferAttribute; both: THREE.BufferAttribute }[] = [];
   /** The strong arm never moves relative to the gun, so it is solved once. */
   private strongPosed = false;
-  private supportGrip: 'under' | 'vertical' | null = null;
+  private supportShown = false;
+  private readonly grips = new Map<SupportGrip, GripPose>();
+  private supportKey = '';
   private readonly supportAt = new THREE.Vector3(NaN, NaN, NaN);
   private readonly supportQuat = new THREE.Quaternion();
   private readonly supportFwd = new THREE.Vector3();
@@ -472,35 +486,54 @@ export class FpsArms {
 
   /**
    * Pose the arms on the gun: the strong hand wraps the grip, and on two-handed
-   * guns the support palm goes to `support` (arm-mount space). Bones are only
+   * guns, or during any reload, the support palm goes to `support` (arm-mount
+   * space) in a blend between two holds. Bones are only
    * re-solved when the support hand has moved.
    */
-  pose(support: THREE.Vector3 | null = null): void {
+  pose(support: THREE.Vector3 | null = null, from: SupportGrip = 'under', to: SupportGrip = from, mix = 0): void {
     if (!this.strongPosed) {
       this.strongPosed = true;
+      this.root.updateWorldMatrix(true, true);
+      const shoulder = this.bones.get(ARM_R_NAMES.shoulder)!;
+      shoulder.parent!.worldToLocal(this.root.parent!.localToWorld(shoulder.position.copy(ARM_SHOULDER_R)));
       this.root.updateWorldMatrix(true, true);
       this.solveArm(ARM_CHAIN_R, ARM_GRIP_WRIST_R, ARM_ELBOW_POLE_R, ARM_HAND_QUAT_R);
       this.poseRightFingers();
     }
-    if (!support || !this.supportGrip || this.supportAt.distanceToSquared(support) < 1e-9) return;
+    if (!support || !this.supportShown) return;
+    const key = `${from}|${to}|${mix.toFixed(4)}`;
+    if (key === this.supportKey && this.supportAt.distanceToSquared(support) < 1e-9) return;
+    const a = this.grip(from);
+    const b = this.grip(to);
+    if (key !== this.supportKey) {
+      this.supportQuat.slerpQuaternions(a.quat, b.quat, mix);
+      this.supportFwd.lerpVectors(a.fwd, b.fwd, mix).normalize();
+      this.supportPalm.lerpVectors(a.palm, b.palm, mix).normalize();
+      for (let i = 0; i < a.fingers.length; i++) a.fingers[i].bone.quaternion.slerpQuaternions(a.fingers[i].quat, b.fingers[i].quat, mix);
+      this.supportKey = key;
+    }
     this.supportAt.copy(support);
     this.root.updateWorldMatrix(true, true);
     const wrist = support.clone().addScaledVector(this.supportFwd, -0.082).addScaledVector(this.supportPalm, -0.03);
     this.solveArm(ARM_CHAIN_L, wrist, ARM_ELBOW_POLE_L, this.supportQuat);
   }
 
-  /** Show or hide the support arm and choose how its hand wraps the gun. */
-  setSupportGrip(grip: 'under' | 'vertical' | null): void {
-    if (grip === this.supportGrip) return;
-    this.supportGrip = grip;
-    for (const l of this.limbs) l.geometry.setIndex(grip ? l.both : l.strong);
-    if (!grip) return;
-    this.supportAt.set(NaN, NaN, NaN);
+  /** Show or hide the support arm. */
+  showSupport(shown: boolean): void {
+    if (shown === this.supportShown) return;
+    this.supportShown = shown;
+    this.supportKey = '';
+    for (const l of this.limbs) l.geometry.setIndex(shown ? l.both : l.strong);
+  }
 
+  /** Hand and finger pose for one hold, solved from the bind pose on first use. */
+  private grip(name: SupportGrip): GripPose {
+    const known = this.grips.get(name);
+    if (known) return known;
     // Read the open bind-pose hand: finger direction, index-pinky line, palm.
     const wrist = this.bones.get(ARM_CHAIN_L[2]);
     const knuckle = [2, 3, 5].map((f) => this.fingerBone('L', f, 1));
-    if (!wrist || knuckle.some((k) => !k)) return;
+    if (!wrist || knuckle.some((k) => !k)) throw new Error('arms.glb: support hand bones missing');
     for (const [name, bone] of this.bones) if (armBoneSide(name) === 'L') bone.quaternion.copy(this.restQuats.get(name)!);
     this.root.updateWorldMatrix(true, true);
     const w = this.boneRigPoint(wrist, new THREE.Vector3());
@@ -511,19 +544,18 @@ export class FpsArms {
       return new THREE.Matrix4().makeBasis(f, n.clone().cross(f), n);
     };
     const rest = basis(middle.sub(w), index.sub(pinky));
-    const pose = SUPPORT_GRIP[grip];
-    this.supportFwd.copy(pose.fwd).normalize();
-    this.supportPalm.copy(pose.palm).addScaledVector(this.supportFwd, -pose.palm.dot(this.supportFwd)).normalize();
-    const want = basis(this.supportFwd, this.supportPalm.clone().cross(this.supportFwd));
+    const pose = SUPPORT_GRIP[name];
+    const fwd = pose.fwd.clone().normalize();
+    const palm = pose.palm.clone().addScaledVector(fwd, -pose.palm.dot(fwd)).normalize();
+    const want = basis(fwd, palm.clone().cross(fwd));
     const restQuat = new THREE.Quaternion();
     wrist.getWorldQuaternion(restQuat);
     restQuat.premultiply(this.root.getWorldQuaternion(new THREE.Quaternion()).invert());
-    this.supportQuat.setFromRotationMatrix(want.multiply(rest.invert())).multiply(restQuat);
+    const quat = new THREE.Quaternion().setFromRotationMatrix(want.multiply(rest.invert())).multiply(restQuat);
 
-    // Finger curl is stored in the bones, so it survives every later solve.
-    this.setRigQuat(wrist, this.supportQuat);
+    this.setRigQuat(wrist, quat);
     this.root.updateMatrixWorld(true);
-    const curlAxis = this.supportFwd.clone().cross(this.supportPalm);
+    const curlAxis = fwd.clone().cross(palm);
     for (const finger of [2, 3, 4, 5]) {
       for (let level = 1; level <= 3; level++) {
         const bone = this.fingerBone('L', finger, level);
@@ -540,6 +572,11 @@ export class FpsArms {
       const angle = 2 * Math.acos(Math.min(1, turn.w));
       if (angle > 1e-3) this.rotateInRigSpace(bone, new THREE.Vector3(turn.x, turn.y, turn.z).normalize(), angle);
     }
+    const fingers = [...this.bones].filter(([n]) => /^Finger_\d_\dL_/.test(n)).map(([, bone]) => ({ bone, quat: bone.quaternion.clone() }));
+    const made: GripPose = { quat, fwd, palm, fingers };
+    this.grips.set(name, made);
+    this.supportKey = '';
+    return made;
   }
 
   private resetBones(list: readonly THREE.Bone[]): void {

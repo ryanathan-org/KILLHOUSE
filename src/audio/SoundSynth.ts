@@ -96,12 +96,15 @@ export class SoundSynth {
     this.noiseWhite = this.createNoiseBuffer(ctx, 2.5, false);
     this.noiseBrown = this.createNoiseBuffer(ctx, 4.0, true);
     this.startAmbientBed();
-    // Kick off sample loading in parallel; the synth voices cover until ready.
-    void this.loadWeaponSamples(ctx);
   }
 
-  /** Decode the cropped G18 WAV pack once the audio context exists. */
-  private async loadWeaponSamples(ctx: AudioContext): Promise<void> {
+  /**
+   * Fetch and decode the G18 WAV pack behind the loading screen. An offline
+   * context can decode before the click that a live AudioContext needs.
+   */
+  async preload(): Promise<void> {
+    if (typeof OfflineAudioContext === 'undefined') return;
+    const ctx = new OfflineAudioContext(1, 1, 48000);
     await Promise.all(
       WEAPON_SAMPLE_FILES.map(async ([key, relPath]) => {
         try {
@@ -380,6 +383,15 @@ export class SoundSynth {
     this.tone('square', 1680, 780, 0.035, 0.2, t, 0.15, 0.001, 0.45);
     this.noiseBurst(t, 0.04, { type: 'bandpass', freq: 2400, q: 1.8, peak: 0.3, wet: 0.18, attack: 0.001 });
     this.noiseBurst(t + 0.02, 0.11, { type: 'bandpass', freq: 1300, freqEnd: 640, q: 1.2, peak: 0.13, wet: 0.12, attack: 0.01 });
+  }
+
+  /** Empty magazine hitting concrete. */
+  magDrop(): void {
+    if (!this.ctx) return;
+    const t = this.now + 0.001;
+    this.noiseBurst(t, 0.05, { type: 'bandpass', freq: 1250, q: 1.3, peak: 0.26, wet: 0.35, attack: 0.001 });
+    this.tone('triangle', 420, 190, 0.06, 0.16, t, 0.3, 0.001, 0.5);
+    this.noiseBurst(t + 0.09, 0.03, { type: 'bandpass', freq: 1900, q: 1.6, peak: 0.1, wet: 0.35, attack: 0.001 });
   }
 
   magInsert(): void {

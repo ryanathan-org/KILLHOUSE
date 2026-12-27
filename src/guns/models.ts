@@ -27,6 +27,8 @@ export interface GunParts {
   support: V3;
   /** Where the support hand goes to change the magazine or load a shell. */
   magHand: V3;
+  /** Bolt catch or charging handle, for the support hand. */
+  boltHand: V3;
 }
 
 const GRIP: readonly (readonly [number, number])[] = [
@@ -183,7 +185,7 @@ function kh4(mats: GunMaterials, lo: Loadout): GunParts {
     body: p.build(mats, 'kh4'), slide: s.build(mats, 'kh4_bolt'), slideTravel: 0.34, magazine: mag,
     irons: foldingIrons(mats, -0.72, 3.26, bore + 0.27, 2.0),
     mount: { optic: [0, bore + 0.27, -0.1], muzzle: [0, bore, 4.3], under: [0, bore - 0.29, 2.75], side: [-0.27, bore + 0.02, 3.0] },
-    eject: [-0.25, bore, 0.45], ironY: 2.0, support: [0, bore - 0.27, 2.3], magHand: [0, 0.1, 0.78],
+    eject: [-0.25, bore, 0.45], ironY: 2.0, support: [0, bore - 0.27, 2.3], magHand: [0, 0.1, 0.78], boltHand: [0.24, 1.08, 0.3],
   };
 }
 
@@ -221,7 +223,7 @@ function lr7(mats: GunMaterials, lo: Loadout): GunParts {
     magazine: boxMag(mats, { z: 0.72, top: 0.8, depth: 0.68, width: 0.28, len: lo.magazine === 'extmag' ? 1.5 : 0.95, curve: 0.08 }),
     irons: foldingIrons(mats, -0.72, 4.02, bore + 0.28, 2.04),
     mount: { optic: [0, bore + 0.28, 0], muzzle: [0, bore, 5.55], under: [0, bore - 0.33, 3.6], side: [-0.29, bore + 0.03, 3.8] },
-    eject: [-0.27, bore, 0.45], ironY: 2.04, support: [0, bore - 0.29, 2.5], magHand: [0, 0.25, 0.78],
+    eject: [-0.27, bore, 0.45], ironY: 2.04, support: [0, bore - 0.29, 2.5], magHand: [0, 0.25, 0.78], boltHand: [0.26, 1.08, 0.3],
   };
 }
 
@@ -259,7 +261,7 @@ function vx9(mats: GunMaterials, lo: Loadout): GunParts {
     body: p.build(mats, 'vx9'), slide: s.build(mats, 'vx9_bolt'), slideTravel: 0.3, magazine: mag,
     irons: foldingIrons(mats, -0.62, 2.08, bore + 0.29, 1.94),
     mount: { optic: [0, bore + 0.29, -0.05], muzzle: [0, bore, 2.72], under: [0, 0.92, 1.85], side: [-0.25, bore, 1.95] },
-    eject: [-0.22, bore, 0.5], ironY: 1.94, support: [0, 0.95, 1.75], magHand: [0, 0.05, 0.78],
+    eject: [-0.22, bore, 0.5], ironY: 1.94, support: [0, 0.95, 1.75], magHand: [0, 0.05, 0.78], boltHand: [0.36, bore + 0.12, 0.7],
   };
 }
 
@@ -312,7 +314,7 @@ function br12(mats: GunMaterials, lo: Loadout): GunParts {
     body: p.build(mats, 'br12'), slide: pump.build(mats, 'br12_pump'), slideTravel: 0.72, magazine: shell.build(mats, 'br12_shell'),
     irons: irons.build(mats, 'br12_irons'),
     mount: { optic: [0, bore + 0.26, 0.3], muzzle: [0, bore, 4.7], under: [0, tubeY, 3.4], side: [-0.17, tubeY + 0.02, 3.5] },
-    eject: [-0.25, bore, 0.4], ironY: bore + 0.42, support: [0, tubeY - 0.18, 2.5], magHand: [0, 0.72, 0.5],
+    eject: [-0.25, bore, 0.4], ironY: bore + 0.42, support: [0, tubeY - 0.18, 2.5], magHand: [0, 0.72, 0.5], boltHand: [0, 0.72, 0.5],
   };
 }
 

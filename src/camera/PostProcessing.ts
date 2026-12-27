@@ -566,10 +566,18 @@ export class PostProcessing {
    * first shot or reload does not stall. Programs depend on the output target.
    */
   async precompile(): Promise<void> {
+    // Boot only: this waits on every material, so none may be disposed meanwhile.
     this.renderer.setRenderTarget(this.quality === 'potato' ? null : this.composer.renderTarget1);
     const done = this.renderer.compileAsync(this.scene, this.camera);
     this.renderer.setRenderTarget(null);
     await done;
+  }
+
+  /** Build missing shaders without waiting, for preset changes during play. */
+  compile(): void {
+    this.renderer.setRenderTarget(this.quality === 'potato' ? null : this.composer.renderTarget1);
+    this.renderer.compile(this.scene, this.camera);
+    this.renderer.setRenderTarget(null);
   }
 
   /** Resize the composer in CSS pixels; the composer multiplies by pixelRatio. */

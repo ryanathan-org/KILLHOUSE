@@ -607,6 +607,8 @@ export class TargetRange {
 
     // Ensure world positions are valid before the first frame.
     scene.updateMatrixWorld(true);
+    // Kept outside the culled console: hiding a light recompiles every shader.
+    scene.attach(this.resetLight);
     consoleGroup.updateWorldMatrix(true, true);
     this.buttonMesh.getWorldPosition(this.buttonWorldPosition);
     this.resetMask = zoneMaskAt(this.resetSwitchPosition.x, this.resetSwitchPosition.z);

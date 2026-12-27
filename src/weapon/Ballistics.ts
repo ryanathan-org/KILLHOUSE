@@ -721,7 +721,8 @@ export class Ballistics {
     this.flashCone.visible = true;
     this.flashConeMaterial.opacity = 1;
 
-    this.flashLight.position.copy(muzzleWorld).addScaledVector(dir, 0.35);
+    // Well ahead of the muzzle, or the support hand and barrel burn out.
+    this.flashLight.position.copy(muzzleWorld).addScaledVector(dir, 0.9);
     this.flashLight.intensity = this.flashPeak;
 
     // Powder sparks / embers spitting ahead and sideways.

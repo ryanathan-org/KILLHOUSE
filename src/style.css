@@ -1029,4 +1029,5 @@ kbd {
   .gunsmith nav button { padding: 6px 9px; }
   .gs-parts button, .gs-slots button { padding: 6px 8px; }
   .gs-parts button span { font-size: 11px; }
+  .gs-slots button * { white-space: normal; }
 }

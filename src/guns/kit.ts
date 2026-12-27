@@ -229,7 +229,7 @@ export function createGunMaterials(env: THREE.Texture | null, colors: FinishColo
     rubber: std(0x0b0c0d, 1, 0, 0.12, 0.8),
     bright: std(0x8d9296, 0.4, 1, 0.55, 0.15),
     brass: std(0x8a6a2c, 0.6, 0.8, 0.4, 0.1),
-    glass: new THREE.MeshStandardMaterial({ color: 0x24465c, roughness: 0.06, metalness: 1, envMap: env, envMapIntensity: 0.5, vertexColors: true }),
+    glass: new THREE.MeshStandardMaterial({ color: 0x16242e, roughness: 0.05, metalness: 1, envMap: env, envMapIntensity: 0.45, vertexColors: true }),
     red: std(0x8e1f1a, 0.6, 0.1, 0.5, 0.4),
   };
 }

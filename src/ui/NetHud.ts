@@ -1,9 +1,10 @@
 import { GUNS } from '../guns/catalog';
 import type { MatchResult } from '../net/career';
-import { KILLS_TO_WIN, type MatchPhase, type PlayerState } from '../net/shared';
+import type { MatchPhase, PlayerState, Rules } from '../net/shared';
 
 export interface NetFrame {
   phase: MatchPhase;
+  rules: Rules;
   /** Seconds left in this phase, 0 when it has no end. */
   left: number;
   code: string;
@@ -135,19 +136,21 @@ export class NetHud {
 
   update(f: NetFrame): void {
     this.root.hidden = false;
-    const clock = `${Math.floor(f.left / 60)}:${String(Math.floor(f.left % 60)).padStart(2, '0')}`;
-    this.text('.net-top b', f.phase === 'play' ? clock : f.phase === 'count' ? `Deploying in ${Math.ceil(f.left)}` : f.phase === 'over' ? `Training in ${Math.ceil(f.left)}` : 'Training');
+    // One against one shows our score first.
+    const [mine, theirs] = [f.players.find((p) => p.id === f.me), f.players.find((p) => p.id !== f.me)];
+    const duel = f.rules.mode === 'duel' && mine && theirs;
+    this.text('.net-top b', f.phase === 'play' ? (duel ? `${mine.kills} : ${theirs.kills}` : `${mine?.kills ?? 0} kills`) : f.phase === 'count' ? `Deploying in ${Math.ceil(f.left)}` : f.phase === 'over' ? `Training in ${Math.ceil(f.left)}` : 'Training');
     const lead = f.players[0];
-    this.text('.net-top span', f.phase === 'play' && !lead?.kills ? `First to ${KILLS_TO_WIN}` : f.phase === 'play' ? `${lead.id === f.me ? 'You lead' : `${lead.name} leads`} with ${lead.kills}` : `Room ${f.code}, ${f.players.length} ${f.players.length === 1 ? 'player' : 'players'}`);
+    this.text('.net-top span', f.phase === 'play' && duel ? `1v1 against ${theirs.name}` : f.phase === 'play' && !lead?.kills ? 'Free for all' : f.phase === 'play' ? `${lead.id === f.me ? 'You lead' : `${lead.name} leads`} with ${lead.kills}` : `Room ${f.code}, ${f.players.length} ${f.players.length === 1 ? 'player' : 'players'}`);
 
     this.hurtLevel = Math.max(f.hp < 40 && !f.down ? 0.35 : 0, this.hurtLevel * 0.975);
     this.q('.net-hurt').style.opacity = String(f.down ? 1 : this.hurtLevel);
     this.q('.net-hp').classList.toggle('is-low', f.hp < 40);
-    this.q('.net-hp').hidden = f.phase === 'training' || f.phase === 'count';
+    this.q('.net-hp').hidden = !f.rules.friendly && (f.phase === 'training' || f.phase === 'count');
     this.q('.net-hp i').style.width = `${f.hp}%`;
     this.text('.net-hp b', String(Math.round(f.hp)));
 
-    if (f.down) this.banner(`Shot by ${f.down.by}`, f.phase === 'play' ? `Back in ${Math.ceil(f.down.left)}` : '', 200);
+    if (f.down) this.banner(`Shot by ${f.down.by}`, f.phase === 'over' ? '' : `${f.rules.mode === 'duel' && f.phase === 'play' ? 'Next round' : 'Back'} in ${Math.ceil(f.down.left)}`, 200);
     else if (performance.now() > this.bannerUntil) this.q('.net-banner').classList.remove('is-on');
 
     const board = this.q('.net-board');

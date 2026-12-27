@@ -634,6 +634,14 @@ export class Ballistics {
     return null;
   }
 
+  /** Is something solid between two points? */
+  blocked(from: THREE.Vector3, to: THREE.Vector3): boolean {
+    const way = to.clone().sub(from);
+    const length = way.length();
+    const hit = length > 0.5 ? this.probe(from, way.divideScalar(length), length - 0.4) : null;
+    return hit !== null && hit.object.userData.player === undefined;
+  }
+
   /** Non-destructive raycast used by the laser dot and auto-exposure probe. */
   probe(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance = 42): ProbeHit | null {
     const hit = this.findHit(origin, direction, maxDistance);
@@ -893,7 +901,7 @@ export class Ballistics {
       // The room decides the damage; this is the puff off the jacket.
       this.spawnDebris(point, normal, [0x4a4640, 0x6d665c], 8, 0.7);
       this.spawnSmoke(point, normal, 2, 0xa89c88, 0.4, 0.7);
-      this.audio.impact('rubber', distance);
+      this.audio.impact('rubber', point);
       this.finishImpact({ surface: 'target', distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: null });
       return;
     }
@@ -927,7 +935,7 @@ export class Ballistics {
         // Foam and vinyl: a dull thud and crumbs, no ringing steel.
         this.spawnDebris(point, normal, [0xd9cdb8, 0xb9a98c, 0x4a4640], 12, 0.8);
         this.spawnSmoke(point, normal, 2, 0xa89c88, 0.4, 0.8);
-        this.audio.impact('rubber', distance);
+        this.audio.impact('rubber', point);
         if (!p.owner) this.options.onTargetHit?.(result, result.label);
         this.targetHits += 1;
         this.finishImpact({ surface: 'target', distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: hit.targetId });
@@ -937,7 +945,7 @@ export class Ballistics {
       this.spawnDebris(point, normal, [0xe8e6df, 0xcfcdc6, 0x3a3a3c, 0xe4b33a], 9, 1.25);
       this.spawnSmoke(point, normal, 2, 0x77766f, 0.55, 0.85);
       this.spawnImpactLight(point, normal, 0xffb45e, 30 * energyScale, 0.12);
-      this.audio.targetPing(distance, result?.kind ?? 'torso', result?.pitchScale ?? 1);
+      this.audio.targetPing(point, result?.kind ?? 'torso', result?.pitchScale ?? 1);
       if (result && !p.owner) this.options.onTargetHit?.(result, result.label);
       this.targetHits += 1;
       this.finishImpact({
@@ -955,14 +963,14 @@ export class Ballistics {
     // Whoever shot it tells everyone what broke.
     const prop = p.owner ? null : this.options.breakables.hit(hit.object, hit.faceIndex, 1);
     if (prop?.broken) {
-      this.breakEffects(prop, point, normal, distance);
+      this.breakEffects(prop, point, normal);
       this.options.onWorldHit?.(worldSurface);
       this.worldHits += 1;
       this.finishImpact({ surface: worldSurface, distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: null });
       return;
     }
-    if (prop?.kind === 'drum' || prop?.kind === 'fuelDrum') this.audio.drumDent(distance);
-    this.audio.impact(worldSurface, distance);
+    if (prop?.kind === 'drum' || prop?.kind === 'fuelDrum') this.audio.drumDent(point);
+    this.audio.impact(worldSurface, point);
     this.addDecal(point, normal, worldSurface);
 
     if (worldSurface === 'plywood') {
@@ -1000,7 +1008,7 @@ export class Ballistics {
   }
 
   /** Show and sound a prop breaking, and take along what it held up or blew up. */
-  breakEffects(prop: BreakableProp, point: THREE.Vector3, normal: THREE.Vector3, distance: number): void {
+  breakEffects(prop: BreakableProp, point: THREE.Vector3, normal: THREE.Vector3): void {
     const { breakables, targets } = this.options;
     // Its bullet holes go with it.
     const reach = prop.box.clone().expandByScalar(0.06);
@@ -1011,19 +1019,19 @@ export class Ballistics {
     }
     const center = prop.box.getCenter(new THREE.Vector3());
     if (prop.kind === 'lamp' || prop.kind === 'exit') {
-      this.audio.glassBreak(distance);
-      this.audio.sparkZap(distance);
+      this.audio.glassBreak(center);
+      this.audio.sparkZap(center);
       this.spawnSparks(point, normal, 30, 0xffe2a0, 1.3);
       this.spawnDebris(point, normal, [0xe8f0f2, 0xb9c6c9, 0x55585c], 16, 0.9);
       this.spawnImpactLight(point, normal, 0xffe0a0, 26, 0.14);
     } else if (prop.kind === 'fuelDrum') {
-      this.audio.drumBlast(distance);
+      this.audio.drumBlast(center);
       const up = new THREE.Vector3(0, 1, 0);
       this.spawnSparks(center, up, 60, 0xffa040, 2.6);
       this.spawnDebris(center, up, [0x8a2a1e, 0x3a3a3c, 0x1c1c1c], 26, 2.2);
       this.spawnSmoke(center, up, 8, 0x3a3632, 1.6, 1.8);
       this.spawnImpactLight(center, up, 0xff8a30, 160, 0.4);
-      for (const other of breakables.near(center, BLAST_RADIUS)) this.breakToo(other, up, distance);
+      for (const other of breakables.near(center, BLAST_RADIUS)) this.breakToo(other, up);
       const at = new THREE.Vector3();
       for (const t of targets.targets) {
         t.plateGroup.getWorldPosition(at);
@@ -1033,20 +1041,20 @@ export class Ballistics {
       }
     } else {
       const wood = prop.kind !== 'sign';
-      if (wood) this.audio.woodBreak(distance);
-      else this.audio.impact('metal', distance);
+      if (wood) this.audio.woodBreak(center);
+      else this.audio.impact('metal', center);
       const palette = wood ? [0xc9a577, 0xa9865f, 0x7c5a38, 0x5a3f26] : [0xd5d7da, 0x9fa3a8, 0x56595d];
       this.spawnDebris(center, normal, palette, 34, 1.3);
       this.spawnSmoke(center, normal, wood ? 5 : 2, wood ? 0x9a8365 : 0x8e8c86, 0.8, 1.2);
     }
-    for (const other of breakables.restingOn(prop)) this.breakToo(other, normal, distance);
+    for (const other of breakables.restingOn(prop)) this.breakToo(other, normal);
   }
 
-  private breakToo(prop: BreakableProp, normal: THREE.Vector3, distance: number): void {
+  private breakToo(prop: BreakableProp, normal: THREE.Vector3): void {
     if (prop.broken) return;
     this.options.breakables.break(prop.id);
     this.options.breakables.onBreak?.(prop);
-    this.breakEffects(prop, prop.box.getCenter(new THREE.Vector3()), normal, distance);
+    this.breakEffects(prop, prop.box.getCenter(new THREE.Vector3()), normal);
   }
 
   private finishImpact(report: ImpactReport): void {

@@ -29,6 +29,8 @@ export interface GunPoints {
   magHand: V3;
   /** Bolt catch or charging handle, for the support hand. */
   boltHand: V3;
+  /** The handle is on the right, so the hand comes over the top. */
+  boltOver?: boolean;
 }
 
 export const POINTS: Record<BuiltGun, GunPoints> = {
@@ -38,11 +40,11 @@ export const POINTS: Record<BuiltGun, GunPoints> = {
   },
   ak47: {
     mount: { optic: [0, 1.6, 0], muzzle: [0, 1.17, 5.3], under: [0, 1, 2.3], side: [-0.22, 1.16, 3.05] }, bore: 0.075, slideTravel: 0,
-    eject: [-0.22, 1.35, 0.9], ironY: 1.655, guard: [0.019, 0.037, 0.1, 0.008], support: [0, 0.98, 2.35], magHand: [0, 0.05, 1.2], boltHand: [0.2, 1.4, 0.8],
+    eject: [-0.22, 1.35, 0.9], ironY: 1.655, guard: [0.019, 0.037, 0.1, 0.008], support: [0, 0.98, 2.35], magHand: [0, 0.05, 1.2], boltHand: [-0.05, 1.58, 0.6], boltOver: true,
   },
   akt: {
     mount: { optic: [0, 1.5, 0], muzzle: [0, 1.13, 4.95], under: [0, 0.91, 2.35], side: [-0.24, 1.1, 2.7] }, bore: 0.075, slideTravel: 0.5,
-    eject: [-0.22, 1.3, 0.9], ironY: 1.565, guard: [0.018, 0.031, 0.08, 0.007], support: [0, 0.92, 2.1], magHand: [0, 0.1, 1.1], boltHand: [0.2, 1.35, 0.8],
+    eject: [-0.22, 1.3, 0.9], ironY: 1.565, guard: [0.018, 0.031, 0.08, 0.007], support: [0, 0.92, 2.1], magHand: [0, 0.1, 1.1], boltHand: [-0.05, 1.5, 0.6], boltOver: true,
   },
   aug: {
     mount: { optic: [0, 1.85, 0], muzzle: [0, 1.15, 3.86], under: [0, 0.8, 1.3], side: [-0.16, 1.15, 1.75] }, bore: 0.075, slideTravel: 0,
@@ -50,7 +52,7 @@ export const POINTS: Record<BuiltGun, GunPoints> = {
   },
   garand: {
     mount: { optic: [0, 1.6, 0], muzzle: [0, 1.45, 7.2], under: [0, 1, 2.3], side: [-0.24, 1.36, 4.1] }, bore: 0.08, slideTravel: 0.9,
-    eject: [-0.1, 1.6, 0.9], ironY: 1.7, guard: [0.02, 0.031, 0.1, 0.01], stock: { pitch: -0.28, roll: -0.42, shift: [0.004, -0.007, 0.004] }, support: [0, 0.94, 2.1], magHand: [0, 1.78, 0.85], boltHand: [0, 1.7, 0.9],
+    eject: [-0.1, 1.6, 0.9], ironY: 1.7, guard: [0.02, 0.031, 0.1, 0.01], stock: { pitch: -0.28, roll: -0.42, shift: [0.004, -0.007, 0.004] }, support: [0, 0.94, 2.1], magHand: [0, 1.88, 0.85], boltHand: [0, 1.7, 0.9],
   },
   m4s: {
     mount: { optic: [0, 1.46, 0.9], muzzle: [0, 1.24, 5.68], under: [0, 0.9, 3], side: [-0.2, 1.02, 3.75] }, bore: 0.125, slideTravel: 0.75,

@@ -4,9 +4,6 @@ import type { GunId } from '../guns/catalog';
 // no three.js: the server imports this file as it is.
 
 export const MAX_PLAYERS = 8;
-export const KILLS_TO_WIN = 20;
-/** A match also ends after this long. */
-export const MATCH_SECONDS = 600;
 /** From someone using the computer to everyone deploying. */
 export const COUNT_SECONDS = 5;
 /** Seconds the final scoreboard stays up before everyone is back in training. */
@@ -44,7 +41,7 @@ export type HitPart = 'head' | 'torso' | 'legs';
 
 /** Damage per bullet or pellet at any range. Fire rate and pellets are in GUNS (guns/catalog.ts). */
 export const GUN_DAMAGE: Record<GunId, number> = { g17: 28, mp5: 24, ak47: 36, akt: 33, aug: 29, garand: 62, m4s: 11, r870: 14 };
-export const PART_SCALE: Record<HitPart, number> = { head: 2.5, torso: 1, legs: 0.75 };
+export const PART_SCALE: Record<HitPart, number> = { head: 4, torso: 1, legs: 0.75 };
 
 export interface PlayerState {
   id: number;
@@ -56,6 +53,8 @@ export interface PlayerState {
   /** Radians, three.js convention: yaw 0 looks down -Z, pitch up is positive. */
   yaw: number;
   pitch: number;
+  /** Metres the head is out to the right, round a corner. */
+  lean: number;
   /** Bit flags: 1 sprinting, 2 aiming, 4 reloading, 8 weapon light on, 16 protected. */
   flags: number;
   hp: number;
@@ -65,16 +64,26 @@ export interface PlayerState {
   /** Round trip in milliseconds, as last measured. */
   ping: number;
 }
+export const MAX_LEAN = 0.4;
 export const FLAG = { sprint: 1, aim: 2, reload: 4, light: 8, protected: 16 } as const;
+
+/** Free for all, or one against one in rounds: a kill ends the round and both start again. */
+export type Mode = 'free' | 'duel';
+export interface Rules {
+  mode: Mode;
+  /** Players can also hurt each other in the training room. */
+  friendly: boolean;
+}
 
 /** Everyone trains together until someone deploys the room from the computer. */
 export type MatchPhase = 'training' | 'count' | 'play' | 'over';
 
 /** Browser to server. */
 export type ClientMessage =
-  | { t: 'hello'; name: string; skin: Skin; gun: GunId }
+  /** `rules` only count from whoever opens the room. */
+  | { t: 'hello'; name: string; skin: Skin; gun: GunId; rules?: Rules }
   /** Movement, TICK_RATE per second. */
-  | { t: 'move'; p: Vec3; yaw: number; pitch: number; flags: number; gun: GunId }
+  | { t: 'move'; p: Vec3; yaw: number; pitch: number; lean: number; flags: number; gun: GunId }
   /** One shot: eye position, one unit direction per pellet, and the server time the shooter was seeing. */
   | { t: 'shot'; o: Vec3; d: Vec3[]; at: number; gun: GunId }
   /** A lamp or prop this player broke. */
@@ -83,11 +92,16 @@ export type ClientMessage =
   | { t: 'reset' }
   /** Used the computer: start the match, or call it off while it counts down. */
   | { t: 'deploy' }
+  /** Change the room's rules, at the computer in training. */
+  | { t: 'rules'; rules: Rules }
+  /** Matches have no limit: someone ends them. */
+  | { t: 'end' }
   | { t: 'ping'; c: number; rtt: number };
 
 /** Server to browser. */
 export type ServerMessage =
-  | { t: 'welcome'; id: number; now: number; phase: MatchPhase; ends: number; broken: number[]; players: PlayerState[] }
+  | { t: 'welcome'; id: number; now: number; phase: MatchPhase; ends: number; broken: number[]; players: PlayerState[]; rules: Rules }
+  | { t: 'rules'; rules: Rules }
   | { t: 'full' }
   | { t: 'join'; id: number; name: string }
   | { t: 'leave'; id: number; name: string }
@@ -127,19 +141,20 @@ export function rayBox(o: Vec3, d: Vec3, min: Vec3, max: Vec3, far: number): num
   return near;
 }
 
-/** Nearest body part a unit ray hits on a player standing at feet position `p`. */
-export function rayPlayer(o: Vec3, d: Vec3, p: Vec3, far: number): { part: HitPart; distance: number } | null {
+/** Nearest body part a unit ray hits on a player with feet at `p`, leaning `lean` metres (x, z) at the head. */
+export function rayPlayer(o: Vec3, d: Vec3, p: Vec3, far: number, [lx, lz]: readonly [number, number] = [0, 0]): { part: HitPart; distance: number } | null {
   let best: { part: HitPart; distance: number } | null = null;
   const take = (part: HitPart, distance: number | null): void => {
     if (distance !== null && distance >= 0 && distance <= (best?.distance ?? far)) best = { part, distance };
   };
-  const cx = p[0] - o[0];
+  const cx = p[0] + lx - o[0];
   const cy = p[1] + 1.6 - o[1];
-  const cz = p[2] - o[2];
+  const cz = p[2] + lz - o[2];
   const along = cx * d[0] + cy * d[1] + cz * d[2];
   const off = cx * cx + cy * cy + cz * cz - along * along;
   if (along > 0 && off < 0.14 * 0.14) take('head', Math.max(0, along - Math.sqrt(0.14 * 0.14 - off)));
-  take('torso', rayBox(o, d, [p[0] - 0.24, p[1] + 0.85, p[2] - 0.24], [p[0] + 0.24, p[1] + 1.46, p[2] + 0.24], far));
+  const [tx, tz] = [p[0] + lx * 0.55, p[2] + lz * 0.55];
+  take('torso', rayBox(o, d, [tx - 0.24, p[1] + 0.85, tz - 0.24], [tx + 0.24, p[1] + 1.46, tz + 0.24], far));
   take('legs', rayBox(o, d, [p[0] - 0.2, p[1], p[2] - 0.2], [p[0] + 0.2, p[1] + 0.85, p[2] + 0.2], far));
   return best;
 }

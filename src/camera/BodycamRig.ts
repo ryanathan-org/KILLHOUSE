@@ -35,8 +35,8 @@ export class BodycamRig {
   private readonly bodyYawSpring = new Spring(0, 46, 12, 1);
 
   // Impulse-driven recoil.
-  private readonly recoilPitch = new Spring(0, 105, 13, 1);
-  private readonly recoilYaw = new Spring(0, 88, 11.5, 1);
+  private readonly recoilPitch = new Spring(0, 170, 22, 1);
+  private readonly recoilYaw = new Spring(0, 150, 20, 1);
   private readonly recoilRoll = new Spring(0, 96, 12, 1);
 
   // Blended poses.
@@ -63,8 +63,8 @@ export class BodycamRig {
   adsZoom = 1;
   adsTime = 1;
   deadzoneRad = MathUtils.degToRad(4.5);
-  sensitivity = 0.00205;
-  sensitivityScale = 1;
+  /** Same scale as Valorant: a mouse count turns 0.07 degrees times this. */
+  sensitivity = 1;
   aimSensitivity = 1;
   bobScale = 1;
 
@@ -146,9 +146,11 @@ export class BodycamRig {
   /** Feed raw mouse movement (counts, not radians). */
   applyLook(dx: number, dy: number): void {
     if (dx === 0 && dy === 0) return;
-    const adsScale = (this.sensitivityScale * (1 - 0.32 * this.adsBlend) * MathUtils.lerp(1, this.aimSensitivity, MathUtils.clamp(this.adsBlend, 0, 1))) / Math.pow(this.adsZoom, 0.85 * MathUtils.clamp(this.adsBlend, 0, 1));
+    // Aimed, the turn shrinks with the view, so the picture moves as fast as from the hip.
+    const view = Math.tan(MathUtils.degToRad(this.adsFov) / 2) / Math.tan(MathUtils.degToRad(this.baseFov) / 2) / this.adsZoom;
+    const adsScale = MathUtils.lerp(1, view * this.aimSensitivity, MathUtils.clamp(this.adsBlend, 0, 1));
     this.lookSensitivityNow = adsScale;
-    const factor = this.sensitivity * adsScale;
+    const factor = MathUtils.degToRad(0.07) * this.sensitivity * adsScale;
     this.targetYaw -= dx * factor;
     this.targetPitch -= dy * factor;
     this.targetPitch = MathUtils.clamp(this.targetPitch, -1.12, 1.04);

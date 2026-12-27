@@ -246,7 +246,7 @@ export class CasingField {
 
     if (touching && strongestImpact > 0.32 && c.soundCooldown <= 0) {
       const volume = Math.min(0.17, 0.045 + strongestImpact * 0.03);
-      this.audio.shellTinkle(volume, (0.82 + Math.random() * 0.5) * (1.28 - Math.min(0.45, strongestImpact * 0.12)));
+      this.audio.shellTinkle(volume, (0.82 + Math.random() * 0.5) * (1.28 - Math.min(0.45, strongestImpact * 0.12)), pos);
       c.soundCooldown = 0.05;
       c.bounces += 1;
     }

@@ -3,7 +3,8 @@ export type QualityPreset = 'high' | 'balanced' | 'potato';
 export interface DebugSettings {
   fisheye: number;
   deadzone: number;
-  sensitivity: number;
+  /** Valorant's number. */
+  sens: number;
   aimSensitivity: number;
   volume: number;
   exposure: number;
@@ -20,7 +21,7 @@ export interface DebugSettings {
 export const DEFAULT_DEBUG_SETTINGS: DebugSettings = {
   fisheye: 0.72,
   deadzone: 4.5,
-  sensitivity: 1,
+  sens: 0.5,
   aimSensitivity: 1,
   volume: 0.82,
   exposure: 0,
@@ -45,13 +46,15 @@ interface SliderDef {
   max: number;
   step: number;
   format: (value: number) => string;
+  /** Typed in instead of dragged. */
+  typed?: true;
 }
 
 const pct = (v: number): string => `${Math.round(v * 100)}%`;
 const signedEv = (v: number): string => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)} EV`;
 
 const SLIDERS: SliderDef[] = [
-  { key: 'sensitivity', label: 'MOUSE SENSITIVITY', min: 0.1, max: 4, step: 0.05, format: (v) => `${v.toFixed(2)}x` },
+  { key: 'sens', label: 'SENSITIVITY (SAME AS VALORANT)', min: 0.01, max: 10, step: 0.001, format: () => '', typed: true },
   { key: 'aimSensitivity', label: 'AIMED SENSITIVITY', min: 0.2, max: 2, step: 0.05, format: (v) => `${v.toFixed(2)}x` },
   { key: 'volume', label: 'VOLUME', min: 0, max: 1, step: 0.01, format: pct },
   { key: 'fisheye', label: 'FISHEYE LENS', min: 0, max: 1, step: 0.01, format: pct },
@@ -140,14 +143,16 @@ export class DebugPanel {
       value.className = 'debug-row-value';
       head.append(name, value);
       const input = document.createElement('input');
-      input.type = 'range';
+      input.type = def.typed ? 'number' : 'range';
       input.min = String(def.min);
       input.max = String(def.max);
       input.step = String(def.step);
       input.value = String(this.settings[def.key]);
       input.dataset.key = def.key;
       input.addEventListener('input', () => {
-        const next = Number(input.value);
+        const next = input.valueAsNumber;
+        // Half typed, or out of range: keep the last good one.
+        if (!(next >= def.min && next <= def.max)) return;
         this.settings[def.key] = next;
         value.textContent = def.format(next);
         this.emit();

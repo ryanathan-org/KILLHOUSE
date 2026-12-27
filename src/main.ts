@@ -241,7 +241,7 @@ async function main(): Promise<void> {
   function applySettings(s: DebugSettings): void {
     if (!game) return;
     game.rig.setDeadzoneDegrees(s.deadzone);
-    game.rig.sensitivityScale = s.sensitivity;
+    game.rig.sensitivity = s.sens;
     game.rig.aimSensitivity = s.aimSensitivity;
     audio.setVolume(s.volume);
     saveSettings(s);
@@ -408,7 +408,7 @@ async function main(): Promise<void> {
       input.consumeMouseDelta();
     } else if (!testMode && playing && !input.hasUnlockedInput) {
       playing = false;
-      hud.showPaused(game?.session.online ? 'The room goes on without you. You can still be shot.' : undefined);
+      hud.showPaused(game?.session.online ? 'The room goes on without you. You can still be shot.' : undefined, undefined, game?.session.phase === 'play');
     }
   };
 
@@ -474,11 +474,15 @@ async function main(): Promise<void> {
     const { session } = game;
     if (what === 'settings') toggleDebugPanel();
     else if (what === 'menu') toMainMenu();
+    else if (what === 'end') {
+      session.send({ t: 'end' });
+      hud.onBegin?.();
+    }
     else if (what === 'career') hud.page((host) => careerPage(host, session.career, () => hud.page(null)));
     else {
-      hud.page((host) => multiplayerPage(host, invited, async (code, name, skin) => {
+      hud.page((host) => multiplayerPage(host, invited, async (code, name, skin, rules) => {
         void audio.unlock();
-        await session.join(code, name, skin);
+        await session.join(code, name, skin, rules);
         // Reloading or sharing the address leads back to this room.
         const url = new URL(window.location.href);
         url.searchParams.set('room', code);
@@ -749,7 +753,7 @@ async function main(): Promise<void> {
   function switchGun(g: GameContext, id: GunId): void {
     if (g.weapon.gunId === id || !chooseGun(id)) return;
     saveLoadouts(loadouts, id);
-    g.audio.magInsert();
+    g.audio.magInsert(id);
   }
 
   function stepGame(g: GameContext, dt: number, elapsed: number): void {
@@ -863,6 +867,11 @@ async function main(): Promise<void> {
       input.endFrame();
       return;
     }
+    if (g.session.online && g.session.nearComputer) {
+      const { rules } = g.session;
+      if (input.wasPressed('KeyC')) g.session.send({ t: 'rules', rules: { ...rules, mode: rules.mode === 'duel' ? 'free' : 'duel' } });
+      if (input.wasPressed('KeyV')) g.session.send({ t: 'rules', rules: { ...rules, friendly: !rules.friendly } });
+    }
     if (input.wasPressed('KeyG') && playing && g.session.alive) {
       openGunsmith();
       input.endFrame();
@@ -960,6 +969,7 @@ async function main(): Promise<void> {
     const zoneMask = g.map.updateVisibility(g.camera);
     g.targets.setVisibilityMask(zoneMask);
     g.ballistics.setVisibilityMask(zoneMask);
+    g.audio.listen(g.camera);
     g.session.update(dt, zoneMask, playing && input.isDown('Tab'));
 
     renderer.shadowMap.needsUpdate = g.weapon.lightLit && (quality === 'high' || frameIndex++ % 2 === 0);

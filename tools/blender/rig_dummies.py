@@ -6,11 +6,12 @@ Every bone keeps the character's own axes at rest, so the game can turn them
 without knowing each one's bind pose. Characters face +Z in the game, -Y here.
 """
 import heapq
+import math
 import sys
 from pathlib import Path
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from mathutils.kdtree import KDTree
 
 ONLY = sys.argv[sys.argv.index("--") + 1:]
@@ -44,38 +45,127 @@ BONES = {
 }
 
 
+def split_legs(ms, J):
+    """Which leg a point is on, told by what it is joined to: legs may cross."""
+    # Under this height the legs no longer touch.
+    top = (J["legL"][1] + J["shinL"][1]) / 2
+    tree_points, sides = [], []
+    for o in ms:
+        near = {}
+        co = [v.co for v in o.data.vertices]
+        first = {}
+        root = [first.setdefault(tuple(round(c, 4) for c in p), i) for i, p in enumerate(co)]
+
+        def find(i):
+            while root[i] != i:
+                root[i] = root[root[i]]
+                i = root[i]
+            return i
+
+        for e in o.data.edges:
+            a, b = e.vertices
+            if co[a].z < top and co[b].z < top:
+                root[find(a)] = find(b)
+        for i, p in enumerate(co):
+            if p.z < top:
+                near.setdefault(find(i), []).append(p)
+        for group in near.values():
+            # The end nearest the hip decides for the whole piece.
+            high = max(p.z for p in group)
+            if high < 0.02:
+                continue
+            ends = [p for p in group if p.z > high - 0.03]
+            x = sum(p.x for p in ends) / len(ends)
+
+            def off(s):
+                (kx, kz), (hx, hz), (fx, fz) = J["shin" + s], J["leg" + s], J["foot" + s]
+                (ax, az), (bx, bz) = ((kx, kz), (hx, hz)) if high > kz else ((fx, fz), (kx, kz))
+                return abs(x - ax - (bx - ax) * (high - az) / (bz - az))
+            side = min("LR", key=off)
+            tree_points += group
+            sides += [side] * len(group)
+    return nearest_leg(tree_points, sides, top)
+
+
+def nearest_leg(points, sides, top):
+    tree = KDTree(len(points))
+    for i, p in enumerate(points):
+        tree.insert(p, i)
+    tree.balance()
+    return lambda p: sides[tree.find(p)[1]] if p.z < top else None
+
+
+def straighten_feet(ms, at, on_leg):
+    """Turn feet that rest pointing sideways, twisting the boot from the knee down."""
+    points = [(v, on_leg(v.co)) for o in ms for v in o.data.vertices]
+    points = [(v, s) for v, s in points if s]
+    for s in "LR":
+        own = [v for v, side in points if side == s]
+        ankle, knee = at["foot" + s], at["shin" + s]
+        # The shaft just over the heel: the foot sticks out from under it.
+        shaft = [v.co for v in own if ankle.z + 0.06 < v.co.z < ankle.z + 0.14]
+        ankle.xy = [(min(p[k] for p in shaft) + max(p[k] for p in shaft)) / 2 for k in (0, 1)]
+        sole = [v.co for v in own if v.co.z < ankle.z * 0.7]
+        mid = sum(sole, Vector()) / len(sole)
+        xx, yy, xy = (sum((p - mid)[a] * (p - mid)[b] for p in sole) for a, b in ((0, 0), (1, 1), (0, 1)))
+        along = math.atan2(2 * xy, xx - yy) / 2
+        tip = Vector((math.cos(along), math.sin(along), 0))
+        if tip.dot(mid - ankle) < 0:
+            tip.negate()
+        turn = -math.atan2(tip.x, -tip.y)
+        print("FOOT", s, round(math.degrees(turn)))
+        if abs(turn) < 0.2:
+            continue
+        for v in own:
+            if v.co.z < knee.z:
+                k = min(1, (knee.z - v.co.z) / (knee.z - ankle.z))
+                c = ankle.lerp(knee, 1 - k)
+                c.z = v.co.z
+                v.co = c + Matrix.Rotation(turn * k, 3, "Z") @ (v.co - c)
+    return nearest_leg([v.co.copy() for v, _ in points], [side for _, side in points], max(v.co.z for v, _ in points))
+
+
 def rig(name):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(OUT / f"{name}.glb"))
-    ms = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    J = JOINTS[name]
+    old = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+    # Rigged before: the bone shapes go, and the body goes back to where JOINTS was measured.
+    shift = J["legL"][0] - (old.matrix_world @ old.data.bones["legL"].head_local).x if old else 0
+    ms = [o for o in bpy.context.scene.objects if o.type == "MESH" and (o.vertex_groups or not old)]
     for o in ms:
-        o.data.transform(o.matrix_world)
+        o.modifiers.clear()
+        o.data.transform(Matrix.Translation((shift, 0, 0)) @ o.matrix_world)
         o.parent = None
         o.matrix_world.identity()
-    for o in [o for o in bpy.data.objects if o.type != "MESH"]:
+    for o in [o for o in bpy.data.objects if o not in ms]:
         bpy.data.objects.remove(o)
-    J = JOINTS[name]
     # Primitives come back as several objects: everything but `hit` is drawn.
     hit = next(o for o in ms if o.name.startswith("hit"))
     drawn = [o for o in ms if o != hit]
     P = [v.co.copy() for v in hit.data.vertices]
+    on_leg = split_legs(ms, J)
 
     def joint(k):
         x, z = J[k]
-        near = sorted(P, key=lambda p: (p.x - x) ** 2 + (p.z - z) ** 2)[:14]
+        # A leg's own points only: crossed legs lie in front of each other.
+        own = [p for p in P if on_leg(p) == k[-1]] if k[:-1] in ("shin", "foot") else P
+        near = sorted(own, key=lambda p: (p.x - x) ** 2 + (p.z - z) ** 2)[:14]
         ys = [p.y for p in near]
         return Vector((x, (min(ys) + max(ys)) / 2, z))
 
     at = {k: joint(k) for k in J}
     for a, b in (("hips", "spine"), ("chest", "spine"), ("top", "head")):
         at[a].y = at[b].y
+    on_leg = straighten_feet(ms, at, on_leg)
     for s in "LR":
-        at["toe" + s].y = at["foot" + s].y - 0.12
+        at["toe" + s].xy = (at["foot" + s].x, at["foot" + s].y - 0.12)
     # The body's middle goes to the origin.
     mid = Vector(((at["legL"].x + at["legR"].x) / 2, at["hips"].y, 0))
     for o in ms:
         for v in o.data.vertices:
             v.co -= mid
+    leg_at = lambda p: on_leg(p + mid)
     at = {k: p - mid for k, p in at.items()}
     names = [b for b in BONES if b in at]
 
@@ -94,6 +184,7 @@ def rig(name):
 
     def weights(p, arms):
         out = {}
+        leg = leg_at(p)
         for b in names:
             side = b[-1]
             a, c, r = at[b], at[BONES[b][1]], BONES[b][2]
@@ -101,6 +192,9 @@ def rig(name):
             d = (p - a.lerp(c, t)).length / r
             # A leg never pulls on the other one.
             if side in "LR" and b[:-1] in ("leg", "shin", "foot"):
+                if leg:
+                    out[b] = 1 / max(d, 0.08) ** 5 if side == leg else 0
+                    continue
                 m = (at[b[:-1] + "L"].x + at[b[:-1] + "R"].x) / 2
                 wrong = (m - p.x) if side == "L" else (p.x - m)
                 if wrong > 0:

@@ -21,7 +21,7 @@ export class DroppedMags {
   private readonly tmp = new THREE.Vector3();
   private readonly tmpQ = new THREE.Quaternion();
 
-  constructor(private readonly scene: THREE.Scene, private readonly onLand: () => void) {}
+  constructor(private readonly scene: THREE.Scene, private readonly onLand: (at: THREE.Vector3) => void) {}
 
   /** Let go of `mag` where it is now. The original stays with the gun. */
   drop(mag: THREE.Object3D, velocity: THREE.Vector3): void {
@@ -66,7 +66,7 @@ export class DroppedMags {
         if (angle > 1e-5) m.holder.quaternion.premultiply(this.tmpQ.setFromAxisAngle(turn.divideScalar(angle), angle));
         if (m.holder.position.y < FLOOR && m.velocity.y < 0) {
           m.holder.position.y = FLOOR;
-          if (m.velocity.y < -1.2) this.onLand();
+          if (m.velocity.y < -1.2) this.onLand(m.holder.position);
           m.resting = m.velocity.y > -1.2;
           m.velocity.set(m.velocity.x * 0.45, -m.velocity.y * 0.22, m.velocity.z * 0.45);
           m.spin.multiplyScalar(0.3);

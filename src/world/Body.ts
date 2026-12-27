@@ -18,6 +18,8 @@ export interface Reach {
   bend: THREE.Vector3;
   /** Hands only: where the fingers point; without it they follow the forearm. */
   point?: THREE.Vector3;
+  /** Feet only: turned from flat and straight ahead. */
+  turn?: THREE.Quaternion;
 }
 
 /** Everything in the character's own space: metres and radians. */
@@ -125,10 +127,10 @@ export class Body {
     }
   }
 
-  /** Two-bone reach. Feet stay flat, hands follow the forearm. */
+  /** Two-bone reach. Feet stay flat unless turned, hands follow the forearm. */
   private solve(limb: Limb): void {
     const [upper, lower, end] = CHAIN[limb];
-    const { at, bend, point } = this.pose.reach[limb];
+    const { at, bend, point, turn } = this.pose.reach[limb];
     const start = this.place(upper);
     const l1 = this.rest.get(upper)!.distanceTo(this.rest.get(lower)!);
     const l2 = this.rest.get(lower)!.distanceTo(this.rest.get(end)!);
@@ -144,7 +146,7 @@ export class Body {
     this.aim(lower, end, tip.normalize());
     this.place(end);
     const q = this.turned.get(end)!;
-    if (limb.startsWith('leg')) q.identity();
+    if (limb.startsWith('leg')) turn ? q.copy(turn) : q.identity();
     else {
       q.copy(this.turned.get(lower)!);
       if (point) {

@@ -200,7 +200,7 @@ export class LaserSight {
       // the muzzle is right up against the surface so it cannot flood the wall.
       const spill = THREE.MathUtils.clamp((hit.distance - 0.25) / 1.4, 0, 1);
       this.light.position.copy(hit.point).addScaledVector(n, 0.06);
-      this.light.intensity = 0.34 * fade * shimmer * spill;
+      this.light.intensity = 0.05 * fade * shimmer * spill;
     } else {
       this.dot.visible = false;
       this.light.intensity = 0;

@@ -109,6 +109,7 @@ const TEMPLATE = /* html */ `
         <button class="overlay-gunsmith" id="overlay-gunsmith" type="button" disabled>Customise guns</button>
         <button class="overlay-gunsmith for-ready" id="overlay-career" type="button">Career</button>
         <button class="overlay-gunsmith" id="overlay-settings" type="button">Settings</button>
+        <button class="overlay-gunsmith for-match" id="overlay-end" type="button">End match</button>
         <button class="overlay-gunsmith for-paused" id="overlay-menu" type="button">Main menu</button>
       </div>
       <div class="overlay-page" id="overlay-page"></div>
@@ -144,7 +145,7 @@ export class BodycamHUD {
   onCycleQuality?: () => void;
   onGunsmith?: () => void;
   /** The start card's other buttons. */
-  onMenu?: (what: 'multi' | 'career' | 'settings' | 'menu') => void;
+  onMenu?: (what: 'multi' | 'career' | 'settings' | 'menu' | 'end') => void;
 
   private readonly hud: HTMLElement;
   private readonly overlay: HTMLElement;
@@ -204,7 +205,7 @@ export class BodycamHUD {
     this.note = this.el('overlay-note');
     this.gunsmithButton = this.el<HTMLButtonElement>('overlay-gunsmith');
     this.gunsmithButton.addEventListener('click', () => this.onGunsmith?.());
-    for (const what of ['multi', 'career', 'settings', 'menu'] as const) this.el(`overlay-${what}`).addEventListener('click', () => this.onMenu?.(what));
+    for (const what of ['multi', 'career', 'settings', 'menu', 'end'] as const) this.el(`overlay-${what}`).addEventListener('click', () => this.onMenu?.(what));
     this.gunEl = this.el('hud-gun');
 
     this.timeEl = this.el('hud-time');
@@ -314,7 +315,8 @@ export class BodycamHUD {
     this.setText(this.note, 'Headphones recommended. Click the viewport to capture the mouse. Esc pauses.');
   }
 
-  showPaused(sub = 'Pointer released. Session is frozen.', beginLabel = 'Resume recording'): void {
+  showPaused(sub = 'Pointer released. Session is frozen.', beginLabel = 'Resume recording', inMatch = false): void {
+    this.overlay.classList.toggle('in-match', inMatch);
     this.showOverlay('paused');
     this.overlayTitle.textContent = 'Recording paused';
     this.setText(this.overlaySub, sub);

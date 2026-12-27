@@ -32,6 +32,7 @@ export interface GunAsset {
   magHand: THREE.Vector3;
   /** Where the support hand closes the action after an empty reload (two-handed guns). */
   boltHand: THREE.Vector3;
+  boltOver: boolean;
   /** Magazine well, raw units: fresh magazines rock in about this point. */
   magWell: THREE.Vector3;
   /** How far the magazine slides back per unit it drops. */
@@ -136,7 +137,7 @@ export function buildGun(id: BuiltGun, loadout: Loadout, env: THREE.Texture | nu
   const slide = hasPart(id, 'slide') ? part('slide') : new THREE.Group();
   const magazine = part(style === 'shell' ? 'shell' : 'mag');
   // Loose shells and clips are modelled lying on the origin.
-  if (style !== 'mag') magazine.position.set(0, pts.magHand[1] + (style === 'shell' ? 0.16 : -0.6), pts.magHand[2]);
+  if (style !== 'mag') magazine.position.set(0, pts.magHand[1] + (style === 'shell' ? 0.16 : -0.7), pts.magHand[2]);
   const triggerPivot = part('trigger');
   root.add(part('body'), slide, magazine, triggerPivot);
 
@@ -199,7 +200,7 @@ export function buildGun(id: BuiltGun, loadout: Loadout, env: THREE.Texture | nu
     reticle, hasLight: !!loadout.side, hasLaser: loadout.side === 'combo',
     long: true, support: hold, magHand: rawToRoot(...pts.magHand), verticalGrip: vertical, holdShape,
     strongHold: pts.stock && { pitch: pts.stock.pitch, roll: pts.stock.roll, shift: new THREE.Vector3(...pts.stock.shift) },
-    boltHand: rawToRoot(...pts.boltHand), magWell: new THREE.Vector3(0, style === 'mag' ? 0.9 : magazine.position.y, pts.magHand[2]), magRake: style === 'mag' ? 0.1 : 0,
+    boltHand: rawToRoot(...pts.boltHand), boltOver: !!pts.boltOver, magWell: new THREE.Vector3(0, style === 'mag' ? 0.9 : magazine.position.y, pts.magHand[2]), magRake: style === 'mag' ? 0.1 : 0,
     dispose: () => disposeGeometry(root),
   };
 }
@@ -267,7 +268,7 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
     slide: pistol.slide, slideTravel: 0.36, magazine: pistol.magazine, triggerPivot: pistol.triggerPivot,
     muzzle, flashlightLens: pistol.flashlightLens, laserEmitter: pistol.laserEmitter, ejectPort,
     sightY, reticle, hasLight: true, hasLaser: true, long: false, support: PISTOL_HOLD.clone(), verticalGrip: false, holdShape: null,
-    magHand: rawToRoot(0, box.min.y + 0.1, box.min.z + 0.27), boltHand: new THREE.Vector3(),
+    magHand: rawToRoot(0, box.min.y + 0.1, box.min.z + 0.27), boltHand: new THREE.Vector3(), boltOver: false,
     magWell: new THREE.Vector3(0, box.max.y, box.max.z - 0.2), magRake: Math.tan(PISTOL.magTilt),
     dispose: () => {
       for (const e of extras) {

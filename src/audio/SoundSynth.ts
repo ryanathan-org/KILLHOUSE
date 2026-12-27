@@ -1,30 +1,22 @@
+import * as THREE from 'three';
+import type { GunId } from '../guns/catalog';
+
 export type TargetPingKind = 'gong' | 'torso' | 'popper';
 export type FootstepSurface = 'concrete' | 'plywood' | 'rubber';
 export type ImpactSurface = 'concrete' | 'plywood' | 'rubber' | 'metal';
 
-type WeaponSample = 'shot1' | 'shot2' | 'dryFire' | 'magRelease' | 'magInsert' | 'slideRack' | 'slideForward' | `step${number}`;
-
-/** Recorded footsteps to pick from. */
-const STEPS = 8;
-
-const WEAPON_SAMPLE_FILES: Array<[WeaponSample, string]> = [
-  ['shot1', 'audio/g18_shot_1.wav'],
-  ['shot2', 'audio/g18_shot_2.wav'],
-  ['dryFire', 'audio/g18_dry_fire.wav'],
-  ['magRelease', 'audio/g18_mag_release.wav'],
-  ['magInsert', 'audio/g18_mag_insert.wav'],
-  ['slideRack', 'audio/g18_slide_rack.wav'],
-  ['slideForward', 'audio/g18_slide_forward.wav'],
-  // Boots on concrete, cut from one recording (CREDITS.md).
-  ...Array.from({ length: STEPS }, (_, i): [WeaponSample, string] => [`step${i + 1}`, `audio/step_${i + 1}.wav`]),
-];
+/** Recordings in public/audio and how many takes there are of each (CREDITS.md). */
+const TAKES = {
+  g17: 3, ak47: 3, akt: 3, aug: 2, garand: 2, m4s: 2, r870: 2, quiet: 3,
+  mag_out: 1, mag_in: 1, bolt: 1, rack: 1, shell_in: 1, clip_ping: 1, casing: 2,
+  g18_dry_fire: 1, g18_mag_insert: 1, g18_mag_release: 1, g18_slide_forward: 1,
+  concrete: 3, wood: 3, metal: 3, body: 2, steel: 1, drum: 1, glass: 3, break: 2, dink: 1, step: 8,
+} as const;
+type Voice = keyof typeof TAKES;
 
 /**
- * Web Audio soundscape: recorded Glock 18 (G18) shot / handling samples
- * (cropped from the supplied high-quality pistol pack) layered over procedural
- * synthesis for steel target rings, impacts, footsteps, shells, the ambient
- * ventilation bed and a synthetic indoor concrete reverb. Any sample that has
- * not finished loading (or fails to fetch) falls back to the synth voice.
+ * Game sound: recordings of real guns, impacts and boots, in a concrete room.
+ * Only the building's hum and the range machinery are synthesized.
  */
 export class SoundSynth {
   private ctx: AudioContext | null = null;
@@ -34,9 +26,13 @@ export class SoundSynth {
   private noiseWhite: AudioBuffer | null = null;
   private noiseBrown: AudioBuffer | null = null;
   private ambientStarted = false;
-  private samples: Partial<Record<WeaponSample, AudioBuffer>> = {};
-  private shotFlip = 0;
-  private lastStep = 0;
+  private readonly samples = new Map<Voice, AudioBuffer[]>();
+  /** Last take of each voice, so none plays twice in a row. */
+  private readonly lastTake = new Map<Voice, number>();
+
+  private readonly ear = new THREE.Vector3();
+  private readonly facing = new THREE.Vector3();
+  private readonly top = new THREE.Vector3();
 
   volume = 0.82;
   muted = false;
@@ -63,11 +59,11 @@ export class SoundSynth {
     const master = ctx.createGain();
     master.gain.value = this.muted ? 0 : this.volume;
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -14;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 5.5;
+    compressor.threshold.value = -9;
+    compressor.knee.value = 9;
+    compressor.ratio.value = 4;
     compressor.attack.value = 0.002;
-    compressor.release.value = 0.22;
+    compressor.release.value = 0.12;
     master.connect(compressor);
     compressor.connect(ctx.destination);
     this.master = master;
@@ -80,9 +76,9 @@ export class SoundSynth {
     const reverbIn = ctx.createGain();
     reverbIn.gain.value = 1;
     const convolver = ctx.createConvolver();
-    convolver.buffer = this.createIndoorImpulse(ctx, 2.6);
+    convolver.buffer = this.createIndoorImpulse(ctx, 1.4);
     const wet = ctx.createGain();
-    wet.gain.value = 0.62;
+    wet.gain.value = 0.5;
     reverbIn.connect(convolver);
     convolver.connect(wet);
     wet.connect(master);
@@ -94,44 +90,90 @@ export class SoundSynth {
   }
 
   /**
-   * Fetch and decode the G18 WAV pack behind the loading screen. An offline
+   * Fetch and decode every recording behind the loading screen. An offline
    * context can decode before the click that a live AudioContext needs.
    */
   async preload(): Promise<void> {
     this.initialize();
     if (typeof OfflineAudioContext === 'undefined') return;
-    const ctx = new OfflineAudioContext(1, 1, 48000);
-    await Promise.all(
-      WEAPON_SAMPLE_FILES.map(async ([key, relPath]) => {
-        try {
-          const url = new URL(relPath, document.baseURI).toString();
-          const response = await fetch(url);
-          if (!response.ok) return;
-          const bytes = await response.arrayBuffer();
-          const buffer = await ctx.decodeAudioData(bytes);
-          this.samples[key] = buffer;
-        } catch {
-          // Keep the procedural fallback for this voice.
-        }
-      }),
-    );
+    const ctx = new OfflineAudioContext(1, 1, 44100);
+    const load = async (file: string): Promise<AudioBuffer | null> => {
+      try {
+        const response = await fetch(new URL(`audio/${file}.wav`, document.baseURI));
+        return response.ok ? await ctx.decodeAudioData(await response.arrayBuffer()) : null;
+      } catch {
+        return null; // One missing sound is no reason not to start.
+      }
+    };
+    await Promise.all((Object.keys(TAKES) as Voice[]).map(async (voice) => {
+      const n = TAKES[voice];
+      const takes = await Promise.all(Array.from({ length: n }, (_, i) => load(n === 1 ? voice : `${voice}_${i + 1}`)));
+      this.samples.set(voice, takes.filter((t) => t !== null));
+    }));
   }
 
-  /** Play a decoded one-shot; returns false when the sample is unavailable. */
-  private playSample(key: WeaponSample, volume: number, rate = 1, wet = 0.12): boolean {
-    if (!this.ctx || !this.dry) return false;
-    const buffer = this.samples[key];
-    if (!buffer) return false;
-    const when = this.ctx.currentTime + 0.001;
-    const source = this.ctx.createBufferSource();
-    source.buffer = buffer;
-    source.playbackRate.value = rate;
-    const gain = this.ctx.createGain();
-    gain.gain.value = volume;
-    source.connect(gain);
-    this.route(gain, wet, when);
+  /** Every frame: where the player's head is and which way it faces. */
+  listen(camera: THREE.Camera): void {
+    const e = camera.matrixWorld.elements;
+    this.ear.set(e[12], e[13], e[14]);
+    if (!this.ctx) return;
+    this.facing.set(-e[8], -e[9], -e[10]).normalize();
+    this.top.set(e[4], e[5], e[6]).normalize();
+    const { listener: l } = this.ctx;
+    const { ear, facing: f, top } = this;
+    if (l.positionX) {
+      l.positionX.value = ear.x; l.positionY.value = ear.y; l.positionZ.value = ear.z;
+      l.forwardX.value = f.x; l.forwardY.value = f.y; l.forwardZ.value = f.z;
+      l.upX.value = top.x; l.upY.value = top.y; l.upZ.value = top.z;
+    } else {
+      // Firefox still has the older calls only.
+      l.setPosition(ear.x, ear.y, ear.z);
+      l.setOrientation(f.x, f.y, f.z, top.x, top.y, top.z);
+    }
+  }
+
+  /**
+   * Play a take of a recording. `wet` is how much of the room is heard, `after`
+   * a delay in seconds. With `at` it comes from that point in the world.
+   */
+  private play(voice: Voice, volume: number, rate = 1, wet = 0.15, after = 0, at?: THREE.Vector3, sharp = false, muffled = false): void {
+    const takes = this.samples.get(voice);
+    if (!this.ctx || !this.dry || !this.reverbIn || !takes?.length) return;
+    const { ctx } = this;
+    const last = this.lastTake.get(voice) ?? 0;
+    const take = takes.length > 1 ? (last + 1 + Math.floor(Math.random() * (takes.length - 1))) % takes.length : 0;
+    this.lastTake.set(voice, take);
+    const when = ctx.currentTime + 0.001 + after;
+    const source = ctx.createBufferSource();
+    source.buffer = takes[take];
+    source.playbackRate.value = rate * (0.98 + Math.random() * 0.04);
+    const gain = ctx.createGain();
+    gain.gain.value = volume * (muffled ? 0.7 : 1);
+    let out: AudioNode = source.connect(gain);
+    if (muffled) {
+      // Through a wall only the low end is left.
+      const wall = ctx.createBiquadFilter();
+      wall.type = 'lowpass';
+      wall.frequency.value = 850;
+      out = out.connect(wall);
+    }
+    const send = ctx.createGain();
+    send.gain.value = wet;
+    out.connect(send).connect(this.reverbIn);
+    if (at) {
+      // Direction only; how it fades with distance is set per sound. Head shape
+      // filtering tells front from back, but costs more, so impacts go without.
+      const panner = new PannerNode(ctx, { panningModel: sharp ? 'HRTF' : 'equalpower', rolloffFactor: 0, positionX: at.x, positionY: at.y, positionZ: at.z });
+      out = out.connect(panner);
+    }
+    out.connect(this.dry);
     source.start(when);
-    return true;
+  }
+
+  /** Something out in the world: quieter, later and more of the room the further away. */
+  private playAt(voice: Voice, volume: number, at: THREE.Vector3, rate = 1): void {
+    const distance = at.distanceTo(this.ear);
+    this.play(voice, volume / (1 + distance * 0.07), rate, Math.min(0.6, 0.18 + distance * 0.02), Math.min(0.25, distance / 343), at);
   }
 
   private createNoiseBuffer(ctx: AudioContext, seconds: number, brown: boolean): AudioBuffer {
@@ -163,7 +205,7 @@ export class SoundSynth {
       let lowpass = 0;
       for (let i = 0; i < length; i++) {
         const t = i / sampleRate;
-        const decay = Math.exp(-t * 2.25) * (1 - Math.exp(-t * 280));
+        const decay = Math.exp(-t * 4.6) * (1 - Math.exp(-t * 280));
         const noise = (Math.random() * 2 - 1) * decay * 0.34;
         // Darken the tail progressively, like a concrete room absorbing highs.
         const cutoff = 0.16 + 0.45 * Math.exp(-t * 2.8);
@@ -326,45 +368,21 @@ export class SoundSynth {
   // Gunfire and mechanical foley
   // -------------------------------------------------------------------------
 
-  /**
-   * Gunshot. Open-muzzle 9mm guns use the recorded G18 takes; suppressed and
-   * bigger guns are synthesized so each keeps its own voice.
-   * `loud` under 0.5 = suppressed. `pitch` under 1 = bigger gun.
-   */
-  shot(loud = 1, pitch = 1, near = 1): void {
-    if (!this.ctx) return;
-    // Two cropped takes of the supplied G18 pack, alternating with a touch of
-    // random pitch so rapid semi-auto fire never sounds machine-gunned.
-    const recorded = loud >= 0.5 && pitch >= 1;
-    const rate = (0.975 + Math.random() * 0.05) * pitch;
-    const gain = (0.84 + Math.random() * 0.08) * Math.min(1.25, loud) * near;
-    const first = this.shotFlip++ % 2 === 0;
-    if (recorded && ((first ? this.playSample('shot1', gain, rate, 0.1) : this.playSample('shot2', gain, rate, 0.1)) || this.playSample('shot1', gain, rate, 0.1))) {
-      return;
-    }
-    const t = this.now + 0.001;
-    const l = Math.min(1.25, loud) * near;
+  /** `loud` under 0.5 = suppressed. Someone else's gun has a place in the world, and maybe a wall in front. */
+  shot(gun: GunId, loud = 1, at?: THREE.Vector3, muffled = false): void {
     const quiet = loud < 0.5;
-    const body = 1 / pitch;
-    // Supersonic / muzzle crack.
-    this.noiseBurst(t, 0.045, { type: 'highpass', freq: 2800 * pitch, q: 0.7, peak: quiet ? 0.12 * near : l, wet: 0.35, attack: 0.0008 });
-    // Mid-band powder body.
-    this.noiseBurst(t, 0.15 * body, { type: 'bandpass', freq: 1650 * pitch, freqEnd: 520 * pitch, q: 0.62, peak: 0.95 * l, wet: quiet ? 0.25 : 0.62, attack: quiet ? 0.004 : 0.001 });
-    // Low-frequency pressure wave.
-    this.tone('sine', 185 * pitch, 46 * pitch, 0.19 * body, 1.15 * l, t, 0.36, 0.002, 0.42);
-    this.tone('triangle', 310 * pitch, 72 * pitch, 0.085 * body, 0.5 * l, t, 0.3, 0.001, 0.5);
-    // Localized slap from the concrete room.
-    if (!quiet) this.noiseBurst(t + 0.012, 0.32 * body, { type: 'bandpass', freq: 720 * pitch, freqEnd: 290 * pitch, q: 0.7, peak: 0.36 * l, wet: 0.9, attack: 0.02 });
-    // Action cycling clack under the report.
-    this.noiseBurst(t + 0.028, 0.035, { type: 'bandpass', freq: 3100, q: 2.2, peak: 0.26 * near, wet: 0.18, attack: 0.001 });
-    this.tone('square', 1400, 720, 0.045, 0.12 * near, t + 0.03, 0.15, 0.001, 0.5);
+    const near = at ? this.nearness(at) : 1;
+    const room = quiet ? 0.12 : 0.3 + 0.4 * (1 - near);
+    this.play(quiet || gun === 'mp5' ? 'quiet' : gun, (quiet ? 0.6 : 0.95) * near, 1, room, 0, at, true, muffled);
+  }
+
+  /** Loudness of something at a point: full beside us, faint across the building. */
+  private nearness(at: THREE.Vector3): number {
+    return 1 / (1 + (at.distanceTo(this.ear) / 9) ** 1.6);
   }
 
   dryFire(): void {
-    if (this.playSample('dryFire', 0.78, 0.97 + Math.random() * 0.06, 0.1)) return;
-    const t = this.now + 0.001;
-    this.tone('square', 1100, 620, 0.018, 0.22, t, 0.12, 0.001, 0.4);
-    this.noiseBurst(t, 0.025, { type: 'highpass', freq: 2600, q: 0.8, peak: 0.25, wet: 0.15, attack: 0.001 });
+    this.play('g18_dry_fire', 0.7, 1, 0.08);
   }
 
   flashlightClick(): void {
@@ -373,84 +391,38 @@ export class SoundSynth {
     this.noiseBurst(t, 0.018, { type: 'highpass', freq: 3800, q: 1.2, peak: 0.15, wet: 0.08, attack: 0.001 });
   }
 
-  magRelease(): void {
-    if (this.playSample('magRelease', 0.82, 0.98 + Math.random() * 0.04, 0.12)) return;
-    const t = this.now + 0.001;
-    this.tone('square', 1680, 780, 0.035, 0.2, t, 0.15, 0.001, 0.45);
-    this.noiseBurst(t, 0.04, { type: 'bandpass', freq: 2400, q: 1.8, peak: 0.3, wet: 0.18, attack: 0.001 });
-    this.noiseBurst(t + 0.02, 0.11, { type: 'bandpass', freq: 1300, freqEnd: 640, q: 1.2, peak: 0.13, wet: 0.12, attack: 0.01 });
+  magRelease(gun: GunId): void {
+    if (gun === 'garand') this.play('clip_ping', 0.5, 1.5, 0.3);
+    else this.play(gun === 'g17' ? 'g18_mag_release' : 'mag_out', 0.8);
   }
 
   /** Empty magazine hitting concrete. */
-  magDrop(): void {
-    if (!this.ctx) return;
-    const t = this.now + 0.001;
-    this.noiseBurst(t, 0.05, { type: 'bandpass', freq: 1250, q: 1.3, peak: 0.26, wet: 0.35, attack: 0.001 });
-    this.tone('triangle', 420, 190, 0.06, 0.16, t, 0.3, 0.001, 0.5);
-    this.noiseBurst(t + 0.09, 0.03, { type: 'bandpass', freq: 1900, q: 1.6, peak: 0.1, wet: 0.35, attack: 0.001 });
+  magDrop(at: THREE.Vector3): void {
+    this.playAt('metal', 0.24, at, 0.62);
   }
 
-  magInsert(): void {
-    if (this.playSample('magInsert', 0.88, 0.98 + Math.random() * 0.04, 0.12)) return;
-    const t = this.now + 0.001;
-    this.tone('sine', 160, 72, 0.08, 0.55, t, 0.15, 0.002, 0.6);
-    this.noiseBurst(t, 0.055, { type: 'bandpass', freq: 1750, q: 1.4, peak: 0.48, wet: 0.2, attack: 0.001 });
-    this.tone('square', 2100, 900, 0.025, 0.15, t + 0.006, 0.15, 0.001, 0.4);
-    this.noiseBurst(t + 0.045, 0.035, { type: 'bandpass', freq: 2900, q: 2, peak: 0.24, wet: 0.2, attack: 0.001 });
+  magInsert(gun: GunId): void {
+    this.play(gun === 'g17' ? 'g18_mag_insert' : gun === 'm4s' || gun === 'r870' ? 'shell_in' : 'mag_in', 0.8);
   }
 
-  slideRack(): void {
-    if (this.playSample('slideRack', 0.88, 0.98 + Math.random() * 0.04, 0.12)) return;
-    const t = this.now + 0.001;
-    this.noiseBurst(t, 0.13, { type: 'bandpass', freq: 2100, freqEnd: 3400, q: 1.1, peak: 0.3, wet: 0.18, attack: 0.02 });
-    this.tone('sawtooth', 480, 690, 0.12, 0.07, t, 0.1, 0.02, 0.7);
-    this.noiseBurst(t + 0.135, 0.04, { type: 'bandpass', freq: 2600, q: 1.5, peak: 0.46, wet: 0.25, attack: 0.001 });
-    this.tone('square', 1200, 520, 0.04, 0.18, t + 0.135, 0.2, 0.001, 0.4);
+  /** The action closing on a fresh round; on the pump gun, one whole stroke. */
+  action(gun: GunId): void {
+    this.play(gun === 'g17' ? 'g18_slide_forward' : gun === 'r870' ? 'rack' : 'bolt', gun === 'r870' ? 0.55 : 0.75);
   }
 
-  slideForward(): void {
-    if (this.playSample('slideForward', 0.9, 0.98 + Math.random() * 0.04, 0.14)) return;
-    const t = this.now + 0.001;
-    this.noiseBurst(t, 0.035, { type: 'bandpass', freq: 3300, q: 1.4, peak: 0.32, wet: 0.2, attack: 0.001 });
-    this.tone('square', 1500, 580, 0.045, 0.24, t, 0.22, 0.001, 0.4);
-    this.tone('sine', 240, 110, 0.06, 0.28, t, 0.2, 0.001, 0.5);
-    this.noiseBurst(t + 0.012, 0.08, { type: 'bandpass', freq: 1900, freqEnd: 900, q: 1.2, peak: 0.14, wet: 0.35, attack: 0.008 });
+  /** Our bullet landed on another player. */
+  hitMark(head: boolean): void {
+    if (head) this.play('dink', 0.5, 1.15, 0.05);
+    else this.play('body', 0.35, 1.3, 0.05);
   }
 
   // -------------------------------------------------------------------------
   // Steel targets and environment
   // -------------------------------------------------------------------------
 
-  /**
-   * Inharmonic steel plate ring, scheduled after the bullet's travel time.
-   * The room reverb carries the tail so distant plates sound distant.
-   */
-  targetPing(distance: number, kind: TargetPingKind, pitchScale = 1): void {
-    if (!this.ctx) return;
-    const delay = Math.min(0.35, Math.max(0, distance / 343));
-    const t = this.now + delay + 0.001;
-    const s = pitchScale;
-    const base = kind === 'gong' ? 392 : kind === 'torso' ? 610 : 830;
-    const decay = kind === 'gong' ? 1.25 : kind === 'torso' ? 0.72 : 0.42;
-    const ratios =
-      kind === 'gong'
-        ? [1, 2.31, 3.86, 5.62, 7.48]
-        : kind === 'torso'
-          ? [1, 2.56, 4.21, 6.4, 8.1]
-          : [1, 2.78, 4.95, 7.3];
-    const levels = kind === 'gong' ? [0.5, 0.34, 0.24, 0.15, 0.09] : kind === 'torso' ? [0.42, 0.3, 0.18, 0.1, 0.06] : [0.4, 0.24, 0.14, 0.08];
-    const wet = kind === 'gong' ? 0.55 : 0.4;
-    const volume = 1 / (1 + distance * 0.055);
-
-    for (let i = 0; i < ratios.length; i++) {
-      const freq = base * ratios[i] * s * (1 + (i % 2 === 0 ? 0.004 : -0.003));
-      const partialDecay = decay / (1 + i * 0.36);
-      this.tone(i === 0 ? 'triangle' : 'sine', freq, freq * 0.997, partialDecay, levels[i] * volume, t + i * 0.002, wet, 0.0015, 0.9);
-    }
-    // Impact tick + brief metallic scrape.
-    this.noiseBurst(t, 0.022, { type: 'bandpass', freq: 4200 * s, q: 2.4, peak: 0.62 * volume, wet: 0.25, attack: 0.0005 });
-    this.noiseBurst(t + 0.004, 0.09, { type: 'bandpass', freq: 2600 * s, freqEnd: 1500 * s, q: 2.8, peak: 0.2 * volume, wet: 0.35, attack: 0.004 });
-    this.tone('sine', 120, 62, 0.08, 0.22 * volume, t, 0.18, 0.002, 0.5);
+  /** A steel plate rings; bigger ones lower. */
+  targetPing(at: THREE.Vector3, kind: TargetPingKind, pitchScale = 1): void {
+    this.playAt('steel', 0.8, at, (kind === 'gong' ? 0.55 : kind === 'torso' ? 0.8 : 1.05) * pitchScale);
   }
 
   /** Dull thunk when the reset switch is pressed (follow with resetBeep). */
@@ -478,112 +450,44 @@ export class SoundSynth {
     }
   }
 
-  /** `near` 1 = our own feet, less for someone further away. */
-  footstep(surface: FootstepSurface, sprint: boolean, near = 1): void {
-    if (!this.ctx) return;
-    // Never the same step twice in a row. Running lands harder and shorter.
-    this.lastStep = ((this.lastStep + Math.floor(Math.random() * (STEPS - 1))) % STEPS) + 1;
-    const loud = near * (sprint ? 0.62 : 0.36) * (0.85 + Math.random() * 0.3) * (surface === 'rubber' ? 0.6 : 1);
-    if (this.playSample(`step${this.lastStep}`, loud, (sprint ? 1.08 : 0.97) * (surface === 'rubber' ? 0.86 : 1) * (0.96 + Math.random() * 0.08), 0.22)) return;
-    const t = this.now + 0.001 + Math.random() * 0.01;
-    const gain = near * (sprint ? 0.34 : 0.22) * (0.85 + Math.random() * 0.3);
-    const toneSweep = surface === 'rubber' ? 95 : surface === 'plywood' ? 130 : 108;
-    this.tone('sine', toneSweep, 48, 0.085, gain * 1.05, t, 0.22, 0.002, 0.5);
-    const center = surface === 'concrete' ? 720 : surface === 'plywood' ? 410 : 300;
-    this.noiseBurst(t, 0.085, {
-      type: 'bandpass',
-      freq: center * (0.85 + Math.random() * 0.3),
-      freqEnd: center * 0.55,
-      q: surface === 'plywood' ? 2.1 : 1.1,
-      peak: gain * 0.72,
-      wet: 0.22,
-      attack: 0.002,
-    });
-    if (surface === 'concrete') {
-      this.noiseBurst(t + 0.012, 0.07, { type: 'highpass', freq: 2300, q: 0.7, peak: gain * 0.2, wet: 0.15, attack: 0.004 });
-    }
-    if (surface === 'plywood') {
-      this.tone('triangle', 210, 150, 0.1, gain * 0.35, t, 0.25, 0.003, 0.8);
-    }
+  /** Our own feet, or someone else's at a point. */
+  footstep(surface: FootstepSurface, sprint: boolean, at?: THREE.Vector3, muffled = false): void {
+    const soft = surface === 'rubber';
+    const near = at ? this.nearness(at) * 1.3 : 1;
+    // Running lands harder and shorter.
+    this.play('step', near * (sprint ? 0.62 : 0.36) * (0.85 + Math.random() * 0.3) * (soft ? 0.6 : 1), (sprint ? 1.08 : 0.97) * (soft ? 0.86 : 1), 0.22, 0, at, true, muffled);
   }
 
-  impact(surface: ImpactSurface, distance: number): void {
-    if (!this.ctx) return;
-    const t = this.now + Math.min(0.2, distance / 343);
-    const volume = 1 / (1 + distance * 0.06);
-    if (surface === 'plywood') {
-      this.noiseBurst(t, 0.06, { type: 'bandpass', freq: 780, q: 2.2, peak: 0.34 * volume, wet: 0.25, attack: 0.001 });
-      this.tone('triangle', 190, 120, 0.07, 0.16 * volume, t, 0.25, 0.001, 0.7);
-    } else if (surface === 'rubber') {
-      this.noiseBurst(t, 0.045, { type: 'lowpass', freq: 620, q: 0.8, peak: 0.3 * volume, wet: 0.12, attack: 0.001 });
-    } else {
-      this.noiseBurst(t, 0.05, { type: 'bandpass', freq: 1700, freqEnd: 600, q: 0.9, peak: 0.34 * volume, wet: 0.3, attack: 0.001 });
-      this.noiseBurst(t, 0.025, { type: 'highpass', freq: 3500, q: 0.8, peak: 0.15 * volume, wet: 0.2, attack: 0.001 });
-    }
+  impact(surface: ImpactSurface, at: THREE.Vector3): void {
+    const voice = surface === 'plywood' ? 'wood' : surface === 'rubber' ? 'body' : surface;
+    this.playAt(voice, surface === 'metal' ? 0.45 : 0.6, at, surface === 'rubber' ? 1.2 : 1);
   }
 
-  /** Bulb glass burst followed by a scatter of tinkling shards. */
-  glassBreak(distance: number): void {
-    if (!this.ctx) return;
-    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
-    const v = 1 / (1 + distance * 0.07);
-    this.noiseBurst(t, 0.07, { type: 'highpass', freq: 2600, q: 0.7, peak: 0.46 * v, wet: 0.32, attack: 0.0008 });
-    this.noiseBurst(t + 0.008, 0.2, { type: 'bandpass', freq: 4800, freqEnd: 2200, q: 1.15, peak: 0.34 * v, wet: 0.4, attack: 0.002 });
-    this.tone('triangle', 3100, 1800, 0.16, 0.13 * v, t, 0.35, 0.001, 0.7);
-    const shards = 4 + Math.floor(Math.random() * 3);
-    for (let i = 0; i < shards; i++) {
-      const when = t + 0.02 + Math.random() * 0.2;
-      const f = 3200 + Math.random() * 3600;
-      this.noiseBurst(when, 0.045 + Math.random() * 0.04, { type: 'bandpass', freq: f, q: 2.4, peak: (0.1 + Math.random() * 0.08) * v, wet: 0.3, attack: 0.001 });
-      this.tone('sine', f * 0.72, f * 0.66, 0.05 + Math.random() * 0.05, 0.05 * v, when, 0.3, 0.001, 0.9);
-    }
+  glassBreak(at: THREE.Vector3): void {
+    this.playAt('glass', 0.8, at);
   }
 
-  /** Splintering crack for crates and plywood barricades. */
-  woodBreak(distance: number): void {
-    if (!this.ctx) return;
-    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
-    const v = 1 / (1 + distance * 0.06);
-    this.noiseBurst(t, 0.18, { type: 'bandpass', freq: 760, freqEnd: 320, q: 1.1, peak: 0.55 * v, wet: 0.3, attack: 0.001 });
-    this.noiseBurst(t + 0.01, 0.06, { type: 'highpass', freq: 2300, q: 0.8, peak: 0.22 * v, wet: 0.2, attack: 0.001 });
-    this.tone('triangle', 150, 62, 0.16, 0.42 * v, t, 0.24, 0.002, 0.55);
-    for (let i = 0; i < 4; i++) {
-      const when = t + 0.015 + Math.random() * 0.14;
-      this.noiseBurst(when, 0.028 + Math.random() * 0.03, { type: 'bandpass', freq: 850 + Math.random() * 1400, q: 2.2, peak: (0.12 + Math.random() * 0.1) * v, wet: 0.22, attack: 0.001 });
-    }
+  /** Crates and plywood barricades. */
+  woodBreak(at: THREE.Vector3): void {
+    this.playAt('break', 0.9, at, 0.85);
   }
 
-  /** Hollow dent thunk for a blue drum taking a round. */
-  drumDent(distance: number): void {
-    if (!this.ctx) return;
-    const t = this.now + Math.min(0.25, distance / 343) + 0.001;
-    const v = 1 / (1 + distance * 0.06);
-    this.tone('sine', 178, 64, 0.2, 0.55 * v, t, 0.22, 0.002, 0.45);
-    this.tone('triangle', 96, 68, 0.16, 0.24 * v, t, 0.26, 0.004, 0.7);
-    this.noiseBurst(t, 0.07, { type: 'bandpass', freq: 540, q: 1.2, peak: 0.34 * v, wet: 0.25, attack: 0.001 });
-    this.noiseBurst(t, 0.03, { type: 'bandpass', freq: 2600, q: 2.4, peak: 0.16 * v, wet: 0.2, attack: 0.001 });
+  /** A blue drum taking a round. */
+  drumDent(at: THREE.Vector3): void {
+    this.playAt('drum', 0.8, at);
   }
 
-  /** Red drum explosion: deep pressure wave, fireball roar and shrapnel. */
-  drumBlast(distance: number): void {
-    if (!this.ctx) return;
-    const t = this.now + Math.min(0.3, distance / 343) + 0.001;
-    const v = 1 / (1 + distance * 0.05);
-    this.tone('sine', 92, 26, 0.55, 1.15 * v, t, 0.4, 0.002, 0.4);
-    this.tone('triangle', 170, 44, 0.32, 0.62 * v, t, 0.32, 0.002, 0.35);
-    this.noiseBurst(t, 0.09, { type: 'lowpass', freq: 1800, freqEnd: 420, q: 0.7, peak: 0.72 * v, wet: 0.35, attack: 0.001 });
-    this.noiseBurst(t + 0.015, 0.6, { type: 'bandpass', freq: 420, freqEnd: 120, q: 0.65, peak: 0.66 * v, wet: 0.75, attack: 0.012, brown: true });
-    this.noiseBurst(t, 0.06, { type: 'highpass', freq: 2400, q: 0.8, peak: 0.34 * v, wet: 0.4, attack: 0.0008 });
-    for (let i = 0; i < 5; i++) {
-      const when = t + 0.07 + Math.random() * 0.35;
-      const f = 900 + Math.random() * 1500;
-      this.noiseBurst(when, 0.06, { type: 'bandpass', freq: f, q: 3, peak: (0.08 + Math.random() * 0.07) * v, wet: 0.55, attack: 0.003 });
-    }
+  /** Red drum explosion: a 12 gauge slowed to a third, over a pressure wave. */
+  drumBlast(at: THREE.Vector3): void {
+    this.playAt('r870', 1.6, at, 0.34);
+    this.playAt('drum', 0.9, at, 0.5);
+    this.tone('sine', 92, 26, 0.55, 0.9 / (1 + at.distanceTo(this.ear) * 0.05), this.now + 0.001, 0.4, 0.002, 0.4);
   }
 
   /** Short electrical buzz and crackle for shot-out signs and lamp sparks. */
-  sparkZap(distance: number): void {
+  sparkZap(at: THREE.Vector3): void {
     if (!this.ctx) return;
+    const distance = at.distanceTo(this.ear);
     const t = this.now + Math.min(0.25, distance / 343) + 0.001;
     const v = 1 / (1 + distance * 0.07);
     this.tone('square', 145 + Math.random() * 60, 62, 0.12, 0.16 * v, t, 0.2, 0.001, 0.4);
@@ -594,13 +498,9 @@ export class SoundSynth {
     }
   }
 
-  /** Tiny brass ping when a casing bounces on concrete. */
-  shellTinkle(volume = 0.12, pitch = 1): void {
-    if (!this.ctx) return;
-    const t = this.now + 0.001;
-    const f = (3200 + Math.random() * 1900) * pitch;
-    this.tone('sine', f, f * 0.94, 0.09, volume, t, 0.25, 0.001, 0.9);
-    this.tone('sine', f * 2.41, f * 2.3, 0.045, volume * 0.45, t, 0.2, 0.001, 0.9);
+  /** A case bouncing on concrete. */
+  shellTinkle(volume: number, pitch: number, at: THREE.Vector3): void {
+    this.playAt('casing', volume * 1.7, at, pitch);
   }
 
   uiClick(): void {

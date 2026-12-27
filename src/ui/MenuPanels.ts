@@ -1,6 +1,6 @@
 import { GUN_ORDER, GUNS } from '../guns/catalog';
 import { MAX_LEVEL, rankFor, UNLOCK_LEVEL, type Career } from '../net/career';
-import { CODE_PATTERN, NAME_MAX, SKINS, type Skin } from '../net/shared';
+import { CODE_PATTERN, NAME_MAX, SKINS, type Rules, type Skin } from '../net/shared';
 
 const KEY = 'killhouse.player';
 const SKIN_NAME: Record<Skin, string> = { mita: 'Mita', rumi: 'Rumi' };
@@ -13,6 +13,20 @@ function make<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTML
   return el;
 }
 
+/** A row of buttons of which one is pressed. */
+function choice<T extends string>(options: readonly (readonly [T, string])[], now: T, pick: (value: T) => void): HTMLElement {
+  const all = options.map(([value, text]) => {
+    const b = make('button', { type: 'button', textContent: text });
+    b.setAttribute('aria-pressed', String(value === now));
+    b.addEventListener('click', () => {
+      pick(value);
+      all.forEach((o) => o.setAttribute('aria-pressed', String(o === b)));
+    });
+    return b;
+  });
+  return make('div', { className: 'menu-pick' }, ...all);
+}
+
 function savedPlayer(): { name: string; skin: Skin } {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? '{}') as { name?: unknown; skin?: unknown };
@@ -23,23 +37,18 @@ function savedPlayer(): { name: string; skin: Skin } {
 }
 
 /** Fills the start card with the multiplayer or career page. */
-export function multiplayerPage(host: HTMLElement, invited: string, join: (code: string, name: string, skin: Skin) => Promise<void>, back: () => void): void {
+export function multiplayerPage(host: HTMLElement, invited: string, join: (code: string, name: string, skin: Skin, rules?: Rules) => Promise<void>, back: () => void): void {
   const player = savedPlayer();
   const name = make('input', { value: player.name, maxLength: NAME_MAX, placeholder: 'Your name', autocomplete: 'off', spellcheck: false, id: 'net-name' });
   const code = make('input', { value: invited, maxLength: 4, placeholder: 'Room code', autocomplete: 'off', spellcheck: false, id: 'net-code' });
   code.addEventListener('input', () => (code.value = code.value.toUpperCase().replace(/[^A-Z]/g, '')));
   const status = make('p', { className: 'menu-status' });
   status.setAttribute('role', 'status');
-  const skins = SKINS.map((s) => {
-    const b = make('button', { type: 'button', textContent: SKIN_NAME[s] });
-    b.setAttribute('aria-pressed', String(s === player.skin));
-    b.addEventListener('click', () => {
-      player.skin = s;
-      skins.forEach((o) => o.setAttribute('aria-pressed', String(o === b)));
-    });
-    return b;
-  });
-  const go = async (room: string): Promise<void> => {
+  const skins = choice(SKINS.map((s) => [s, SKIN_NAME[s]] as const), player.skin, (s) => (player.skin = s));
+  const rules: Rules = { mode: 'duel', friendly: false };
+  const modes = choice([['duel', '1v1'], ['free', 'Free for all']] as const, rules.mode, (m) => (rules.mode = m));
+  const friendly = choice([['off', 'Off'], ['on', 'On']] as const, 'off', (v) => (rules.friendly = v === 'on'));
+  const go = async (room: string, open = false): Promise<void> => {
     if (!CODE_PATTERN.test(room)) {
       status.textContent = 'A room code is four letters.';
       code.focus();
@@ -54,7 +63,7 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
     status.textContent = `Joining ${room}`;
     buttons.forEach((b) => (b.disabled = true));
     try {
-      await join(room, player.name, player.skin);
+      await join(room, player.name, player.skin, open ? rules : undefined);
       status.textContent = '';
     } catch (e) {
       status.textContent = e instanceof Error ? e.message : String(e);
@@ -64,7 +73,7 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
   const create = make('button', { type: 'button', className: 'overlay-begin', textContent: 'Create a room' });
   create.addEventListener('click', () => {
     const pick = crypto.getRandomValues(new Uint32Array(4));
-    void go([...pick].map((n) => LETTERS[n % LETTERS.length]).join(''));
+    void go([...pick].map((n) => LETTERS[n % LETTERS.length]).join(''), true);
   });
   const enter = make('button', { type: 'submit', className: 'overlay-gunsmith', textContent: 'Join' });
   const form = make('form', { className: 'menu-row' }, code, enter);
@@ -76,11 +85,15 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
   host.replaceChildren(
     backButton(back),
     make('label', { className: 'menu-field', htmlFor: 'net-name' }, 'Name', name),
-    make('div', { className: 'menu-field' }, 'Character', make('div', { className: 'menu-pick' }, ...skins)),
+    make('div', { className: 'menu-field' }, 'Character', skins),
+    ...(invited ? [] : [
+      make('div', { className: 'menu-field' }, 'Mode', modes),
+      make('div', { className: 'menu-field' }, 'Friendly fire', friendly),
+      create,
+    ]),
     make('div', { className: 'menu-field' }, 'Join a friend', form),
-    invited ? '' : create,
     status,
-    make('p', { className: 'menu-note', textContent: 'Everyone trains in the same range first. Use the computer by the exit door to deploy the whole room into a match.' }),
+    make('p', { className: 'menu-note', textContent: 'You both start in the training range; friendly fire lets you shoot each other there. The computer by the exit door starts the match and changes these settings. Matches have no limit.' }),
   );
   (invited || player.name ? (invited && !player.name ? name : code) : name).focus();
 }

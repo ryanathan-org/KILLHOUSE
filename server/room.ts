@@ -1,10 +1,10 @@
 import { GUN_ORDER, GUNS } from '../src/guns/catalog';
 import map from '../src/net/map.json';
 import {
-  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EYE_HEIGHT, FLAG, GUN_DAMAGE, KILLS_TO_WIN, MATCH_SECONDS, MAX_HEALTH, MAX_PLAYERS,
+  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EYE_HEIGHT, FLAG, GUN_DAMAGE, MAX_HEALTH, MAX_LEAN, MAX_PLAYERS,
   MAX_REWIND_MS, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, SILENCE_MS, SKINS, SPRINT_SPEED,
   TRAINING_SPAWNS,
-  type ClientMessage, type MatchPhase, type PlayerState, type ServerMessage, type Vec3,
+  type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Vec3,
 } from '../src/net/shared';
 
 // One room's rules. No sockets or timers in here: the caller passes messages
@@ -14,12 +14,19 @@ const FLAG_MASK = FLAG.sprint | FLAG.aim | FLAG.reload | FLAG.light;
 /** Messages a client may send per second before it is cut off. */
 const MESSAGE_LIMIT = 120;
 
+interface Past {
+  at: number;
+  p: Vec3;
+  /** Where the head leans to, metres in x and z. */
+  lean: [number, number];
+}
+
 interface Player {
   state: PlayerState;
   send: (text: string) => void;
   ready: boolean;
   /** Recent positions, for judging shots by what the shooter saw. */
-  past: { at: number; p: Vec3 }[];
+  past: Past[];
   movedAt: number;
   /** Told to go to its new place; older positions still on the way are ignored. */
   arriving: number;
@@ -40,6 +47,7 @@ export class Room {
   private readonly players = new Map<number, Player>();
   private readonly broken = new Set<number>();
   private phase: MatchPhase = 'training';
+  private rules: Rules = { mode: 'duel', friendly: false };
   private ends = 0;
   private nextId = 1;
   private last = 0;
@@ -53,7 +61,7 @@ export class Room {
     if (this.players.size >= MAX_PLAYERS) return null;
     const id = this.nextId++;
     this.players.set(id, {
-      state: { id, name: 'Player', skin: 'mita', gun: 'g17', p: [0, 0, 8.7], yaw: 0, pitch: 0, flags: 0, hp: MAX_HEALTH, alive: false, kills: 0, deaths: 0, ping: 0 },
+      state: { id, name: 'Player', skin: 'mita', gun: 'g17', p: [0, 0, 8.7], yaw: 0, pitch: 0, lean: 0, flags: 0, hp: MAX_HEALTH, alive: false, kills: 0, deaths: 0, ping: 0 },
       send, ready: false, past: [], movedAt: now, arriving: 0, hurtAt: 0, respawnAt: 0, protectedUntil: 0, shots: 0, shotAt: now, windowAt: now, messages: 0,
     });
     return id;
@@ -100,8 +108,14 @@ export class Room {
     p.state.name = name || `Player ${p.state.id}`;
     if (SKINS.includes(m.skin)) p.state.skin = m.skin;
     if (GUN_ORDER.includes(m.gun)) p.state.gun = m.gun;
-    this.tell(p, { t: 'welcome', id: p.state.id, now, phase: this.phase, ends: this.ends, broken: [...this.broken], players: this.states() });
-    for (const o of this.players.values()) if (o !== p && o.ready) this.tell(o, { t: 'join', id: p.state.id, name: p.state.name });
+    if (this.ready().length === 1) this.setRules(m.rules);
+    // A duel is for two: a third player turns it into a free for all.
+    else if (this.phase === 'play' && this.rules.mode === 'duel') this.rules = { ...this.rules, mode: 'free' };
+    this.tell(p, { t: 'welcome', rules: this.rules, id: p.state.id, now, phase: this.phase, ends: this.ends, broken: [...this.broken], players: this.states() });
+    for (const o of this.players.values()) if (o !== p && o.ready) {
+      this.tell(o, { t: 'join', id: p.state.id, name: p.state.name });
+      this.tell(o, { t: 'rules', rules: this.rules });
+    }
     this.spawn(p, now);
   }
 
@@ -109,10 +123,11 @@ export class Room {
     const s = p.state;
     switch (m.t) {
       case 'move': {
-        if (!vec(m.p, 100) || !finite(m.yaw, 1e4) || !finite(m.pitch, 2) || !finite(m.flags, 255) || !s.alive) return;
+        if (!vec(m.p, 100) || !finite(m.yaw, 1e4) || !finite(m.pitch, 2) || !finite(m.lean, MAX_LEAN) || !finite(m.flags, 255) || !s.alive) return;
         if (GUN_ORDER.includes(m.gun)) s.gun = m.gun;
         s.yaw = m.yaw;
         s.pitch = m.pitch;
+        s.lean = m.lean;
         s.flags = (m.flags & FLAG_MASK) | (now < p.protectedUntil ? FLAG.protected : 0);
         const to: Vec3 = [m.p[0], 0, m.p[2]];
         const step = Math.hypot(to[0] - s.p[0], to[2] - s.p[2]);
@@ -128,7 +143,7 @@ export class Room {
           return;
         }
         s.p = to;
-        p.past.push({ at: now, p: to });
+        p.past.push({ at: now, p: to, lean: [Math.cos(s.yaw) * s.lean, -Math.sin(s.yaw) * s.lean] });
         while (p.past.length && now - p.past[0].at > MAX_REWIND_MS + 200) p.past.shift();
         return;
       }
@@ -146,17 +161,35 @@ export class Room {
         this.all({ t: 'reset' });
         return;
       case 'deploy':
-        if (Math.hypot(s.p[0] - COMPUTER[0], s.p[2] - COMPUTER[1]) > COMPUTER_RANGE + 0.7) return;
+        if (!this.atComputer(p)) return;
         if (this.phase === 'count') this.enter('training', now, false);
         else if (this.phase !== 'training') return;
         else if (this.ready().length < 2) this.tell(p, { t: 'note', text: 'Deploying needs a second player' });
+        else if (this.rules.mode === 'duel' && this.ready().length > 2) this.tell(p, { t: 'note', text: '1v1 is for two players. Switch to free for all.' });
         else this.enter('count', now);
+        return;
+      case 'rules':
+        if (this.phase !== 'training' || !this.atComputer(p)) return;
+        this.setRules(m.rules);
+        this.all({ t: 'rules', rules: this.rules });
+        return;
+      case 'end':
+        if (this.phase === 'play') this.enter('over', now);
         return;
       case 'ping':
         if (!finite(m.c, 1e15)) return;
         if (finite(m.rtt, 1e4)) s.ping = Math.max(0, Math.round(m.rtt));
         this.tell(p, { t: 'pong', c: m.c, now });
     }
+  }
+
+  private atComputer({ state: s }: Player): boolean {
+    return Math.hypot(s.p[0] - COMPUTER[0], s.p[2] - COMPUTER[1]) <= COMPUTER_RANGE + 0.7;
+  }
+
+  private setRules(r: Rules | undefined): void {
+    if (!r || typeof r !== 'object') return;
+    this.rules = { mode: r.mode === 'free' ? 'free' : 'duel', friendly: r.friendly === true };
   }
 
   private shot(p: Player, m: ClientMessage & { t: 'shot' }, now: number): void {
@@ -173,7 +206,8 @@ export class Room {
     s.gun = m.gun;
     p.protectedUntil = 0;
     this.all({ t: 'shot', id: s.id, o: m.o, d: m.d, gun: m.gun }, p);
-    if (this.phase !== 'play') return;
+    const match = this.phase === 'play';
+    if (!match && !(this.rules.friendly && this.phase !== 'over')) return;
 
     const at = Math.min(now, Math.max(now - MAX_REWIND_MS, m.at));
     const hurt = new Map<Player, { damage: number; part: 'head' | 'torso' | 'legs' }>();
@@ -182,7 +216,8 @@ export class Room {
       let best: { q: Player; part: 'head' | 'torso' | 'legs'; distance: number } | null = null;
       for (const q of this.players.values()) {
         if (q === p || !q.ready || !q.state.alive || now < q.protectedUntil) continue;
-        const h = rayPlayer(m.o, d, this.positionAt(q, at), best?.distance ?? wall);
+        const then = this.positionAt(q, at);
+        const h = rayPlayer(m.o, d, then.p, best?.distance ?? wall, then.lean);
         if (h) best = { q, ...h };
       }
       if (!best) continue;
@@ -201,14 +236,14 @@ export class Room {
       this.tell(q, { t: 'hurt', by: s.id, from: s.p, damage, hp: v.hp });
       if (!killed) continue;
       v.alive = false;
-      v.deaths += 1;
-      s.kills += 1;
       q.respawnAt = now + RESPAWN_SECONDS * 1000;
-      this.all({ t: 'kill', by: s.id, victim: v.id, gun: m.gun, head: h.part === 'head' });
-      if (s.kills >= KILLS_TO_WIN) {
-        this.enter('over', now);
-        return;
+      if (match) {
+        v.deaths += 1;
+        s.kills += 1;
+        // The round is over: the winner starts again too.
+        if (this.rules.mode === 'duel') p.respawnAt = q.respawnAt;
       }
+      this.all({ t: 'kill', by: s.id, victim: v.id, gun: m.gun, head: h.part === 'head' });
     }
   }
 
@@ -222,15 +257,16 @@ export class Room {
     for (const p of this.players.values()) {
       const s = p.state;
       if (!p.ready) continue;
-      if (!s.alive && p.respawnAt && now >= p.respawnAt && this.phase !== 'over') this.spawn(p, now);
-      if (s.alive && s.hp < MAX_HEALTH && now - p.hurtAt > REGEN_DELAY * 1000) s.hp = Math.min(MAX_HEALTH, s.hp + REGEN_PER_SECOND * dt);
+      if (p.respawnAt && now >= p.respawnAt && this.phase !== 'over') this.spawn(p, now);
+      // A duel round has no second wind.
+      if (s.alive && !(this.phase === 'play' && this.rules.mode === 'duel') && s.hp < MAX_HEALTH && now - p.hurtAt > REGEN_DELAY * 1000) s.hp = Math.min(MAX_HEALTH, s.hp + REGEN_PER_SECOND * dt);
     }
     this.all({ t: 'state', now, players: this.states() });
   }
 
   private enter(phase: MatchPhase, now: number, fresh = true): void {
     this.phase = phase;
-    const seconds = { training: 0, count: COUNT_SECONDS, play: MATCH_SECONDS, over: BREAK_SECONDS }[phase];
+    const seconds = { training: 0, count: COUNT_SECONDS, play: 0, over: BREAK_SECONDS }[phase];
     this.ends = seconds ? now + seconds * 1000 : 0;
     const best = this.ready().sort((a, b) => b.state.kills - a.state.kills || a.state.deaths - b.state.deaths)[0];
     this.all({ t: 'phase', phase, ends: this.ends, ...(phase === 'over' && best ? { winner: best.state.id } : {}) });
@@ -239,6 +275,7 @@ export class Room {
     for (const p of this.ready()) {
       p.state.alive = false;
       p.state.kills = p.state.deaths = 0;
+      p.respawnAt = 0;
     }
     for (const p of this.ready()) this.spawn(p, now);
   }
@@ -258,25 +295,27 @@ export class Room {
     s.p = [best[0], 0, best[1]];
     s.yaw = best[2];
     s.pitch = 0;
+    s.lean = 0;
     s.hp = MAX_HEALTH;
     s.alive = true;
-    p.past = [{ at: now, p: s.p }];
+    p.past = [{ at: now, p: s.p, lean: [0, 0] }];
     p.movedAt = p.arriving = now;
     p.respawnAt = 0;
     p.protectedUntil = this.phase === 'play' ? now + PROTECT_SECONDS * 1000 : 0;
     this.tell(p, { t: 'spawn', p: s.p, yaw: s.yaw });
   }
 
-  private positionAt(q: Player, at: number): Vec3 {
+  private positionAt(q: Player, at: number): Pick<Past, 'p' | 'lean'> {
     const { past } = q;
     for (let i = past.length - 1; i > 0; i--) {
       const a = past[i - 1];
       const b = past[i];
       if (a.at > at) continue;
       const k = b.at > a.at ? Math.min(1, (at - a.at) / (b.at - a.at)) : 1;
-      return [a.p[0] + (b.p[0] - a.p[0]) * k, 0, a.p[2] + (b.p[2] - a.p[2]) * k];
+      const mix = (from: number, to: number): number => from + (to - from) * k;
+      return { p: [mix(a.p[0], b.p[0]), 0, mix(a.p[2], b.p[2])], lean: [mix(a.lean[0], b.lean[0]), mix(a.lean[1], b.lean[1])] };
     }
-    return past[0]?.p ?? q.state.p;
+    return past[0] ?? { p: q.state.p, lean: [0, 0] };
   }
 
   /** Distance to the first wall or whole prop along a ray. */
@@ -299,7 +338,7 @@ export class Room {
 
   private states(): PlayerState[] {
     const r = (v: number): number => Math.round(v * 1000) / 1000;
-    return this.ready().map(({ state: s }) => ({ ...s, p: [r(s.p[0]), 0, r(s.p[2])], yaw: r(s.yaw), pitch: r(s.pitch), hp: Math.round(s.hp) }));
+    return this.ready().map(({ state: s }) => ({ ...s, p: [r(s.p[0]), 0, r(s.p[2])], yaw: r(s.yaw), pitch: r(s.pitch), lean: r(s.lean), hp: Math.round(s.hp) }));
   }
 
   private tell(p: Player, m: ServerMessage): void {

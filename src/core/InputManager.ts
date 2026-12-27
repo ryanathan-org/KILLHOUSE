@@ -256,6 +256,8 @@ export class InputManager {
         this.pointerNy = Math.max(-1, Math.min(1, ((event.clientY - rect.top) / rect.height) * 2 - 1));
       }
     }
+    // Without raw input browsers now and then report the cursor being put back as one huge move.
+    if (!this.rawInput && this.locked && Math.hypot(event.movementX, event.movementY) > 400) return;
     this.deltaX += event.movementX || 0;
     this.deltaY += event.movementY || 0;
   };

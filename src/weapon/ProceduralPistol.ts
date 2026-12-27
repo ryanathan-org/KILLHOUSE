@@ -318,6 +318,8 @@ const SUPPORT_GRIP = {
   // Reload holds: round a magazine, palm flat on the receiver.
   mag: { fwd: new THREE.Vector3(0.35, 0.3, -0.85), palm: new THREE.Vector3(0.95, 0.25, 0.2), curl: [0.75, 1.0, 0.6], thumb: new THREE.Vector3(0.3, 0.75, -0.5) },
   slap: { fwd: new THREE.Vector3(0.05, 0.75, -0.65), palm: new THREE.Vector3(1, -0.1, 0.05), curl: [0.12, 0.22, 0.18], thumb: new THREE.Vector3(0.1, 0.95, 0.2) },
+  // Over the top of the receiver, palm down: a bolt handle, or a clip.
+  press: { fwd: new THREE.Vector3(0.82, -0.25, -0.5), palm: new THREE.Vector3(-0.1, -1, 0.1), curl: [0.45, 0.8, 0.5], thumb: new THREE.Vector3(0.3, -0.35, -0.85) },
 } as const;
 /** `last` is wherever the hand was when keepPose() was called. */
 export type SupportGrip = keyof typeof SUPPORT_GRIP | 'last';

@@ -809,6 +809,15 @@ kbd {
   font-variant-numeric: tabular-nums;
 }
 
+.debug-row input[type='number'] {
+  width: 100%;
+  padding: 6px 8px;
+  font: 14px var(--font-mono);
+  color: var(--amber-hot);
+  background: rgba(238, 243, 245, 0.08);
+  border: 1px solid rgba(238, 243, 245, 0.25);
+}
+
 .debug-row input[type='range'] {
   -webkit-appearance: none;
   appearance: none;
@@ -1052,6 +1061,7 @@ kbd {
 .overlay-begin.is-second:hover:not(:disabled) { background: var(--amber-hot); }
 .overlay:not([data-mode='ready']) .for-ready,
 .overlay:not([data-mode='paused']) .for-paused,
+.overlay:not([data-mode='paused'].in-match) .for-match,
 .overlay[data-mode='loading'] .overlay-more,
 .overlay[data-mode='error'] .overlay-more,
 .overlay[data-mode='ready'] .overlay-load,

@@ -17,3 +17,18 @@ supplied as downloads without licence files. Check their terms before any wider 
 
 Footsteps `public/audio/step_1.wav` to `step_8.wav`: cut from "concrete_17a_boots_walk.wav"
 by sturmankin, CC0 1.0. https://freesound.org/people/sturmankin/sounds/272253/
+
+Gunshots `public/audio/<gun>_*.wav` and `quiet_*.wav`: cut from "The Free Firearm Sound Library"
+by Ben Jaszczak, Brian Nelson, Kevin Heras and Matthew Nanney, CC0 1.0.
+https://opengameart.org/content/the-free-firearm-sound-library
+Recorded guns: AK-47, SKS (AK-T), AR-15 (AUG), M1917 (M1 Garand), Benelli Nova (M4 Super 90),
+Winchester Model 12 (Model 870), Walther PPQ (G17), Carl Gustav M45 (MP5SD, filtered as suppressed).
+
+Reload, action and casing sounds, all CC0 1.0:
+https://opengameart.org/content/gun-reload-sounds (SpringySpringo),
+https://opengameart.org/content/shotgun-reload-sound-effects,
+https://opengameart.org/content/gun-reload-sound-effects (BMacZero)
+
+Impacts and breakage, all CC0 1.0:
+https://opengameart.org/content/75-cc0-breaking-falling-hit-sfx,
+https://opengameart.org/content/100-cc0-metal-and-wood-sfx

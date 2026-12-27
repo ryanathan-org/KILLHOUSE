@@ -39,8 +39,6 @@ export interface GunDef {
   reloadStyle: 'swap' | 'mag' | 'shell' | 'clip';
   /** The support hand works the action between shots. */
   pump?: boolean;
-  /** Shot pitch multiplier for the sound synth: lower is a bigger gun. */
-  pitch: number;
   stats: GunStats;
   slots: Partial<Record<Slot, readonly string[]>>;
 }
@@ -59,42 +57,42 @@ const LIGHTS = ['light', 'combo'] as const;
 
 export const GUNS: Record<GunId, GunDef> = {
   g17: {
-    id: 'g17', name: 'G17', kind: 'Pistol', auto: false, pellets: 1, reloadStyle: 'swap', pitch: 1,
+    id: 'g17', name: 'G17', kind: 'Pistol', auto: false, pellets: 1, reloadStyle: 'swap',
     stats: { magSize: 17, reserve: 68, rpm: 535, recoil: 1, spread: 1, aimTime: 1, mobility: 1, loudness: 1, flash: 1, reload: 1.6, zoom: 1 },
     slots: { optic: ['reddot'], muzzle: ['comp', 'suppressor'], magazine: ['extmag'] },
   },
   mp5: {
-    id: 'mp5', name: 'MP5SD', kind: 'Suppressed submachine gun', auto: true, pellets: 1, reloadStyle: 'mag', pitch: 1.06,
+    id: 'mp5', name: 'MP5SD', kind: 'Suppressed submachine gun', auto: true, pellets: 1, reloadStyle: 'mag',
     stats: { magSize: 30, reserve: 120, rpm: 700, recoil: 0.4, spread: 1.1, aimTime: 1.05, mobility: 0.97, loudness: 0.3, flash: 0.08, reload: 2, zoom: 1 },
     slots: { optic: ['reddot', 'holo', 'scope2'], side: LIGHTS },
   },
   ak47: {
-    id: 'ak47', name: 'AK-47', kind: 'Assault rifle', auto: true, pellets: 1, reloadStyle: 'mag', pitch: 0.79,
+    id: 'ak47', name: 'AK-47', kind: 'Assault rifle', auto: true, pellets: 1, reloadStyle: 'mag',
     stats: { magSize: 30, reserve: 120, rpm: 600, recoil: 0.95, spread: 0.88, aimTime: 1.3, mobility: 0.9, loudness: 1.28, flash: 1.4, reload: 2.4, zoom: 1 },
     slots: { muzzle: ['comp', 'suppressor'], side: LIGHTS },
   },
   akt: {
-    id: 'akt', name: 'AK Tactical', kind: 'Assault rifle', auto: true, pellets: 1, reloadStyle: 'mag', pitch: 0.82,
+    id: 'akt', name: 'AK Tactical', kind: 'Assault rifle', auto: true, pellets: 1, reloadStyle: 'mag',
     stats: { magSize: 30, reserve: 150, rpm: 640, recoil: 0.86, spread: 0.8, aimTime: 1.2, mobility: 0.93, loudness: 1.25, flash: 1.3, reload: 2.2, zoom: 1 },
     slots: { muzzle: ['comp', 'suppressor'], underbarrel: ['vgrip', 'agrip'], side: LIGHTS },
   },
   aug: {
-    id: 'aug', name: 'AUG A1', kind: 'Bullpup rifle, 1.5x scope', auto: true, pellets: 1, reloadStyle: 'mag', pitch: 0.92,
+    id: 'aug', name: 'AUG A1', kind: 'Bullpup rifle, 1.5x scope', auto: true, pellets: 1, reloadStyle: 'mag',
     stats: { magSize: 30, reserve: 150, rpm: 700, recoil: 0.56, spread: 0.72, aimTime: 1.2, mobility: 0.95, loudness: 1.15, flash: 1.1, reload: 2.6, zoom: 1.5 },
     slots: { muzzle: ['suppressor'], side: LIGHTS },
   },
   garand: {
-    id: 'garand', name: 'M1 Garand', kind: 'Battle rifle', auto: false, pellets: 1, reloadStyle: 'clip', pitch: 0.72,
+    id: 'garand', name: 'M1 Garand', kind: 'Battle rifle', auto: false, pellets: 1, reloadStyle: 'clip',
     stats: { magSize: 8, reserve: 56, rpm: 280, recoil: 1.6, spread: 0.35, aimTime: 1.4, mobility: 0.87, loudness: 1.4, flash: 1.5, reload: 2.1, zoom: 1 },
     slots: { side: LIGHTS },
   },
   m4s: {
-    id: 'm4s', name: 'M4 Super 90', kind: 'Semi-auto shotgun', auto: false, pellets: 8, reloadStyle: 'shell', pitch: 0.72,
+    id: 'm4s', name: 'M4 Super 90', kind: 'Semi-auto shotgun', auto: false, pellets: 8, reloadStyle: 'shell',
     stats: { magSize: 7, reserve: 35, rpm: 190, recoil: 1.75, spread: 18, aimTime: 1.25, mobility: 0.91, loudness: 1.35, flash: 1.6, reload: 0.55, zoom: 1 },
     slots: { optic: ['reddot', 'holo'], side: LIGHTS },
   },
   r870: {
-    id: 'r870', name: 'Model 870', kind: 'Pump shotgun', auto: false, pellets: 8, reloadStyle: 'shell', pump: true, pitch: 0.7,
+    id: 'r870', name: 'Model 870', kind: 'Pump shotgun', auto: false, pellets: 8, reloadStyle: 'shell', pump: true,
     stats: { magSize: 7, reserve: 42, rpm: 80, recoil: 1.9, spread: 15, aimTime: 1.2, mobility: 0.93, loudness: 1.35, flash: 1.6, reload: 0.5, zoom: 1 },
     slots: { side: LIGHTS },
   },

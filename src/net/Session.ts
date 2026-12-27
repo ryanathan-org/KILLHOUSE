@@ -11,9 +11,9 @@ import type { DeployDesk } from '../world/DeployDesk';
 import type { DummyModels } from '../world/Dummies';
 import { zoneMaskAt, type KillhouseMap } from '../world/KillhouseMap';
 import type { TargetRange } from '../world/Targets';
-import { loadCareer, MatchTally, saveCareer, type Career } from './career';
+import { loadCareer, MatchTally, saveCareer, type Career, type MatchResult } from './career';
 import { RemotePlayer } from './RemotePlayer';
-import { COMPUTER, COMPUTER_RANGE, FLAG, KILLS_TO_WIN, RESPAWN_SECONDS, TICK_RATE, type ClientMessage, type MatchPhase, type PlayerState, type ServerMessage, type Skin, type Vec3 } from './shared';
+import { COMPUTER, COMPUTER_RANGE, FLAG, RESPAWN_SECONDS, TICK_RATE, type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Skin, type Vec3 } from './shared';
 
 export interface SessionParts {
   scene: THREE.Scene;
@@ -47,6 +47,7 @@ export class Session {
   code = '';
   phase: MatchPhase = 'training';
   alive = true;
+  rules: Rules = { mode: 'duel', friendly: false };
   readonly career: Career = loadCareer();
 
   private socket: WebSocket | null = null;
@@ -68,6 +69,7 @@ export class Session {
   private readonly tmp2 = new THREE.Vector3();
 
   constructor(private readonly on: SessionParts) {
+    window.addEventListener('pagehide', () => this.bank());
     on.map.breakables.onBreak = (prop) => this.send({ t: 'break', id: prop.id });
     on.weapon.onShotFired = this.chain(on.weapon.onShotFired);
   }
@@ -97,7 +99,7 @@ export class Session {
   }
 
   /** Resolves once in the room; rejects with the reason to show. */
-  join(code: string, name: string, skin: Skin): Promise<void> {
+  join(code: string, name: string, skin: Skin, rules?: Rules): Promise<void> {
     this.leave();
     this.code = code;
     return new Promise((resolve, reject) => {
@@ -113,7 +115,7 @@ export class Session {
         settled = true;
       };
       const patience = window.setTimeout(() => fail('The room server did not answer.'), 8000);
-      socket.onopen = () => this.send({ t: 'hello', name, skin, gun: this.on.weapon.gunId });
+      socket.onopen = () => this.send({ t: 'hello', name, skin, gun: this.on.weapon.gunId, rules });
       socket.onmessage = (e) => {
         if (this.socket !== socket) return;
         const m = JSON.parse(String(e.data)) as ServerMessage;
@@ -133,6 +135,7 @@ export class Session {
   }
 
   leave(): void {
+    this.bank();
     const { socket } = this;
     this.socket = null;
     socket?.close();
@@ -170,6 +173,7 @@ export class Session {
         this.id = m.id;
         this.offset = m.now - performance.now();
         this.phase = m.phase;
+        this.rules = m.rules;
         this.ends = m.ends;
         targets.resetAll();
         map.breakables.reset(physics.position);
@@ -215,13 +219,13 @@ export class Session {
         p.fired();
         const o = this.tmp.set(...m.o);
         const muzzle = p.root.visible ? p.muzzle(new THREE.Vector3()) : o.clone();
-        const near = this.nearness(o);
         m.d.forEach((d, i) => ballistics.fire(o, this.tmp2.set(...d), muzzle, 0, i === 0 && p.root.visible ? p.stats.flash : -1, m.id));
-        audio.shot(p.stats.loudness, GUNS[m.gun].pitch, near);
+        audio.shot(m.gun, p.stats.loudness, o.set(...m.o), this.muffled(o));
         return;
       }
       case 'hit':
         hud.hit(m.part === 'head', m.killed);
+        audio.hitMark(m.part === 'head');
         return;
       case 'hurt': {
         const dx = m.from[0] - physics.position.x;
@@ -229,7 +233,7 @@ export class Session {
         // Screen angle to the shooter: 0 ahead, clockwise.
         hud.hurt(Math.atan2(dx, -dz) + rig.getAimYaw(), m.hp);
         rig.addPositionJolt(0.03 * Math.sign(Math.random() - 0.5), -0.02);
-        audio.impact('rubber', 0.5);
+        audio.impact('rubber', this.on.camera.position);
         return;
       }
       case 'kill': {
@@ -248,11 +252,10 @@ export class Session {
         const prop = map.breakables.props[m.id];
         if (!prop || prop.broken) return;
         const center = prop.box.getCenter(this.tmp);
-        const distance = center.distanceTo(this.on.camera.position);
         map.breakables.break(m.id);
-        if (prop.kind === 'lamp' || prop.kind === 'exit') audio.glassBreak(distance);
-        else if (prop.kind === 'fuelDrum') audio.drumBlast(distance);
-        else audio.woodBreak(distance);
+        if (prop.kind === 'lamp' || prop.kind === 'exit') audio.glassBreak(center);
+        else if (prop.kind === 'fuelDrum') audio.drumBlast(center);
+        else audio.woodBreak(center);
         return;
       }
       case 'reset':
@@ -263,13 +266,16 @@ export class Session {
       case 'phase':
         this.enter(m);
         return;
+      case 'rules':
+        this.rules = m.rules;
+        return;
       case 'note':
         hud.banner(m.text, '', 2200);
     }
   }
 
   private enter(m: ServerMessage & { t: 'phase' }): void {
-    const { hud, map, targets, physics, audio } = this.on;
+    const { hud, map, targets, physics, audio, weapon } = this.on;
     const from = this.phase;
     this.phase = m.phase;
     this.ends = m.ends;
@@ -281,18 +287,26 @@ export class Session {
     }
     if (m.phase === 'play') {
       this.startMatch();
-      hud.banner('Fight', `First to ${KILLS_TO_WIN} kills`, 2200);
-      audio.slideRack();
+      hud.banner(this.rules.mode === 'duel' ? '1v1' : 'Fight', this.rules.mode === 'duel' ? 'One life each round' : 'Free for all', 2200);
+      audio.action(weapon.gunId);
     }
     if (m.phase === 'training' && from === 'count') hud.banner('Deployment called off', '', 1800);
     if (m.phase !== 'over') return;
+    const won = m.winner === this.id;
+    const result = this.bank(won);
+    hud.result({ title: won ? 'You win' : `${this.nameOf(m.winner ?? 0)} wins`, career: result });
+  }
+
+  /** Write the match into the career. Also when leaving, because matches have no limit. */
+  private bank(won?: boolean): MatchResult | null {
+    const { tally } = this;
+    this.tally = null;
+    if (!tally || (won === undefined && !tally.kills)) return null;
     const table = ranked(this.players);
     const place = table.findIndex((p) => p.id === this.id) + 1;
-    const won = m.winner === this.id;
-    const result = this.tally?.finish(this.career, won ? 1 : Math.max(2, place), table.length, new Date().toISOString()) ?? null;
-    this.tally = null;
+    const result = tally.finish(this.career, won ? 1 : Math.max(2, place), table.length, new Date().toISOString());
     saveCareer(this.career);
-    hud.result({ title: won ? 'You win' : `${this.nameOf(m.winner ?? 0)} wins`, career: result });
+    return result;
   }
 
   private startMatch(): void {
@@ -324,9 +338,9 @@ export class Session {
     }
   }
 
-  /** Loudness of something at a point: full beside us, faint across the building. */
-  private nearness(at: THREE.Vector3): number {
-    return 1 / (1 + (at.distanceTo(this.on.camera.position) / 9) ** 1.6);
+  /** A wall between us and a sound. */
+  private muffled(at: THREE.Vector3): boolean {
+    return this.on.ballistics.blocked(this.on.camera.position, at);
   }
 
   /** Every frame, also while a menu is open. */
@@ -337,7 +351,7 @@ export class Session {
     if (this.sendIn <= 0) {
       this.sendIn = Math.max(0, this.sendIn + 1 / TICK_RATE);
       const flags = (physics.sprinting ? FLAG.sprint : 0) | (rig.adsBlend > 0.5 ? FLAG.aim : 0) | (weapon.isReloading ? FLAG.reload : 0) | (weapon.flashlightOn && weapon.hasLight ? FLAG.light : 0);
-      if (this.alive) this.send({ t: 'move', p: round(physics.position.toArray()), yaw: rig.viewYaw, pitch: rig.viewPitch, flags, gun: weapon.gunId });
+      if (this.alive) this.send({ t: 'move', p: round(physics.position.toArray()), yaw: rig.viewYaw, pitch: rig.viewPitch, lean: Math.round(rig.leanOffsetApplied * 1000) / 1000, flags, gun: weapon.gunId });
     }
     const now = this.now;
     for (const p of this.others.values()) {
@@ -346,16 +360,17 @@ export class Session {
       const run = (p.state.flags & FLAG.sprint) !== 0;
       if (p.stepped > (run ? 1.25 : 0.8)) {
         p.stepped = 0;
-        if (p.state.alive) audio.footstep(map.getFloorSurface(x, z), run, this.nearness(p.root.position) * 0.9);
+        if (p.state.alive) audio.footstep(map.getFloorSurface(x, z), run, p.root.position, this.muffled(this.tmp.copy(p.root.position).setY(1)));
       }
     }
     const left = this.ends ? Math.max(0, (this.ends - now) / 1000) : 0;
     const me = this.me;
     const names = this.players.map((p) => p.name).join(', ');
+    const rules = `C  ${this.rules.mode === 'duel' ? '1V1' : 'FREE FOR ALL'}    V  FRIENDLY FIRE ${this.rules.friendly ? 'ON' : 'OFF'}`;
     if (this.phase === 'count') desk.show([`ROOM ${this.code}`, names], `Deploying in ${Math.ceil(left)}`, 'X  call it off');
-    else desk.show([`ROOM ${this.code}`, names], this.players.length < 2 ? 'Waiting for a second player' : `${this.players.length} players ready`, this.players.length < 2 ? `Send them the code ${this.code}` : 'X  deploy everyone');
+    else desk.show([`ROOM ${this.code}  ${names}`, rules], this.players.length < 2 ? 'Waiting for a second player' : `${this.players.length} players ready`, this.players.length < 2 ? `Send them the code ${this.code}` : 'X  deploy everyone');
     hud.update({
-      phase: this.phase, left, code: this.code, hp: this.alive ? (me?.hp ?? 100) : 0,
+      phase: this.phase, rules: this.rules, left, code: this.code, hp: this.alive ? (me?.hp ?? 100) : 0,
       players: ranked(this.players), me: this.id, board: showBoard || this.phase === 'over',
       down: this.alive ? null : { by: this.killer, left: Math.max(0, RESPAWN_SECONDS - (performance.now() - this.diedAt) / 1000) },
       ping: Math.round(this.trip),

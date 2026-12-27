@@ -14,3 +14,6 @@ All from Sketchfab.
 
 Characters in `public/models/dummies` (imposter, Rumi, Mita, cartoon male) were
 supplied as downloads without licence files. Check their terms before any wider release.
+
+Footsteps `public/audio/step_1.wav` to `step_8.wav`: cut from "concrete_17a_boots_walk.wav"
+by sturmankin, CC0 1.0. https://freesound.org/people/sturmankin/sounds/272253/

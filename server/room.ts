@@ -1,0 +1,313 @@
+import { GUN_ORDER, GUNS } from '../src/guns/catalog';
+import map from '../src/net/map.json';
+import {
+  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EYE_HEIGHT, FLAG, GUN_DAMAGE, KILLS_TO_WIN, MATCH_SECONDS, MAX_HEALTH, MAX_PLAYERS,
+  MAX_REWIND_MS, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, SILENCE_MS, SKINS, SPRINT_SPEED,
+  TRAINING_SPAWNS,
+  type ClientMessage, type MatchPhase, type PlayerState, type ServerMessage, type Vec3,
+} from '../src/net/shared';
+
+// One room's rules. No sockets or timers in here: the caller passes messages
+// and the time in, so the whole match can be tested without a server.
+
+const FLAG_MASK = FLAG.sprint | FLAG.aim | FLAG.reload | FLAG.light;
+/** Messages a client may send per second before it is cut off. */
+const MESSAGE_LIMIT = 120;
+
+interface Player {
+  state: PlayerState;
+  send: (text: string) => void;
+  ready: boolean;
+  /** Recent positions, for judging shots by what the shooter saw. */
+  past: { at: number; p: Vec3 }[];
+  movedAt: number;
+  /** Told to go to its new place; older positions still on the way are ignored. */
+  arriving: number;
+  hurtAt: number;
+  respawnAt: number;
+  protectedUntil: number;
+  /** Shots it may fire right now (two, for late packets); refills at the gun's rate. */
+  shots: number;
+  shotAt: number;
+  windowAt: number;
+  messages: number;
+}
+
+const finite = (v: unknown, limit: number): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= limit;
+const vec = (v: unknown, limit: number): v is Vec3 => Array.isArray(v) && v.length === 3 && v.every((x) => finite(x, limit));
+
+export class Room {
+  private readonly players = new Map<number, Player>();
+  private readonly broken = new Set<number>();
+  private phase: MatchPhase = 'training';
+  private ends = 0;
+  private nextId = 1;
+  private last = 0;
+
+  get size(): number {
+    return this.players.size;
+  }
+
+  /** Returns the new player's id, or null when the room is full. */
+  join(send: (text: string) => void, now: number): number | null {
+    if (this.players.size >= MAX_PLAYERS) return null;
+    const id = this.nextId++;
+    this.players.set(id, {
+      state: { id, name: 'Player', skin: 'mita', gun: 'g17', p: [0, 0, 8.7], yaw: 0, pitch: 0, flags: 0, hp: MAX_HEALTH, alive: false, kills: 0, deaths: 0, ping: 0 },
+      send, ready: false, past: [], movedAt: now, arriving: 0, hurtAt: 0, respawnAt: 0, protectedUntil: 0, shots: 0, shotAt: now, windowAt: now, messages: 0,
+    });
+    return id;
+  }
+
+  leave(id: number): void {
+    const p = this.players.get(id);
+    if (!p) return;
+    this.players.delete(id);
+    if (p.ready) this.all({ t: 'leave', id, name: p.state.name });
+    if (!this.players.size) {
+      this.phase = 'training';
+      this.ends = 0;
+      this.broken.clear();
+    }
+  }
+
+  /** Returns false when the client should be dropped. */
+  message(id: number, text: string, now: number): boolean {
+    const p = this.players.get(id);
+    if (!p || text.length > 2000) return false;
+    if (now - p.windowAt > 1000) {
+      p.windowAt = now;
+      p.messages = 0;
+    }
+    if (++p.messages > MESSAGE_LIMIT) return false;
+    let m: ClientMessage;
+    try {
+      m = JSON.parse(text) as ClientMessage;
+    } catch {
+      return false;
+    }
+    if (!m || typeof m !== 'object') return false;
+    if (m.t === 'hello') this.hello(p, m, now);
+    else if (p.ready) this.handle(p, m, now);
+    return true;
+  }
+
+  private hello(p: Player, m: ClientMessage & { t: 'hello' }, now: number): void {
+    if (p.ready) return;
+    p.ready = true;
+    // Control characters out; the browser shows names as plain text only.
+    const name = typeof m.name === 'string' ? m.name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e]/g, '').trim().slice(0, NAME_MAX) : '';
+    p.state.name = name || `Player ${p.state.id}`;
+    if (SKINS.includes(m.skin)) p.state.skin = m.skin;
+    if (GUN_ORDER.includes(m.gun)) p.state.gun = m.gun;
+    this.tell(p, { t: 'welcome', id: p.state.id, now, phase: this.phase, ends: this.ends, broken: [...this.broken], players: this.states() });
+    for (const o of this.players.values()) if (o !== p && o.ready) this.tell(o, { t: 'join', id: p.state.id, name: p.state.name });
+    this.spawn(p, now);
+  }
+
+  private handle(p: Player, m: ClientMessage, now: number): void {
+    const s = p.state;
+    switch (m.t) {
+      case 'move': {
+        if (!vec(m.p, 100) || !finite(m.yaw, 1e4) || !finite(m.pitch, 2) || !finite(m.flags, 255) || !s.alive) return;
+        if (GUN_ORDER.includes(m.gun)) s.gun = m.gun;
+        s.yaw = m.yaw;
+        s.pitch = m.pitch;
+        s.flags = (m.flags & FLAG_MASK) | (now < p.protectedUntil ? FLAG.protected : 0);
+        const to: Vec3 = [m.p[0], 0, m.p[2]];
+        const step = Math.hypot(to[0] - s.p[0], to[2] - s.p[2]);
+        if (p.arriving) {
+          if (step > 1 && now - p.arriving < 1500) return;
+          p.arriving = 0;
+        }
+        const allowed = SPRINT_SPEED * 1.3 * Math.min(1, (now - p.movedAt) / 1000) + 0.6;
+        p.movedAt = now;
+        if (step > allowed || this.blocked(to)) {
+          p.arriving = now;
+          this.tell(p, { t: 'spawn', p: s.p, yaw: s.yaw, fix: true });
+          return;
+        }
+        s.p = to;
+        p.past.push({ at: now, p: to });
+        while (p.past.length && now - p.past[0].at > MAX_REWIND_MS + 200) p.past.shift();
+        return;
+      }
+      case 'shot':
+        this.shot(p, m, now);
+        return;
+      case 'break':
+        if (!Number.isInteger(m.id) || m.id < 0 || m.id >= map.props || this.broken.has(m.id) || !s.alive) return;
+        this.broken.add(m.id);
+        this.all({ t: 'break', id: m.id }, p);
+        return;
+      case 'reset':
+        if (this.phase !== 'training' && this.phase !== 'count') return;
+        this.broken.clear();
+        this.all({ t: 'reset' });
+        return;
+      case 'deploy':
+        if (Math.hypot(s.p[0] - COMPUTER[0], s.p[2] - COMPUTER[1]) > COMPUTER_RANGE + 0.7) return;
+        if (this.phase === 'count') this.enter('training', now, false);
+        else if (this.phase !== 'training') return;
+        else if (this.ready().length < 2) this.tell(p, { t: 'note', text: 'Deploying needs a second player' });
+        else this.enter('count', now);
+        return;
+      case 'ping':
+        if (!finite(m.c, 1e15)) return;
+        if (finite(m.rtt, 1e4)) s.ping = Math.max(0, Math.round(m.rtt));
+        this.tell(p, { t: 'pong', c: m.c, now });
+    }
+  }
+
+  private shot(p: Player, m: ClientMessage & { t: 'shot' }, now: number): void {
+    const s = p.state;
+    if (!s.alive || !GUN_ORDER.includes(m.gun) || !vec(m.o, 100) || !finite(m.at, 1e15) || !Array.isArray(m.d)) return;
+    const gun = GUNS[m.gun];
+    if (!m.d.length || m.d.length > gun.pellets) return;
+    for (const d of m.d) if (!vec(d, 1.01) || Math.abs(Math.hypot(...d) - 1) > 0.01) return;
+    if (Math.hypot(m.o[0] - s.p[0], m.o[1] - EYE_HEIGHT, m.o[2] - s.p[2]) > 1.2) return;
+    p.shots = Math.min(2, p.shots + ((now - p.shotAt) / 1000) * (gun.stats.rpm / 60) * 1.15);
+    p.shotAt = now;
+    if (p.shots < 1) return;
+    p.shots -= 1;
+    s.gun = m.gun;
+    p.protectedUntil = 0;
+    this.all({ t: 'shot', id: s.id, o: m.o, d: m.d, gun: m.gun }, p);
+    if (this.phase !== 'play') return;
+
+    const at = Math.min(now, Math.max(now - MAX_REWIND_MS, m.at));
+    const hurt = new Map<Player, { damage: number; part: 'head' | 'torso' | 'legs' }>();
+    for (const d of m.d) {
+      const wall = this.wall(m.o, d);
+      let best: { q: Player; part: 'head' | 'torso' | 'legs'; distance: number } | null = null;
+      for (const q of this.players.values()) {
+        if (q === p || !q.ready || !q.state.alive || now < q.protectedUntil) continue;
+        const h = rayPlayer(m.o, d, this.positionAt(q, at), best?.distance ?? wall);
+        if (h) best = { q, ...h };
+      }
+      if (!best) continue;
+      const sum = hurt.get(best.q) ?? { damage: 0, part: best.part };
+      sum.damage += GUN_DAMAGE[m.gun] * PART_SCALE[best.part];
+      if (best.part === 'head') sum.part = 'head';
+      hurt.set(best.q, sum);
+    }
+    for (const [q, h] of hurt) {
+      const v = q.state;
+      const damage = Math.round(h.damage);
+      v.hp = Math.max(0, v.hp - damage);
+      q.hurtAt = now;
+      const killed = v.hp === 0;
+      this.tell(p, { t: 'hit', victim: v.id, part: h.part, damage, killed });
+      this.tell(q, { t: 'hurt', by: s.id, from: s.p, damage, hp: v.hp });
+      if (!killed) continue;
+      v.alive = false;
+      v.deaths += 1;
+      s.kills += 1;
+      q.respawnAt = now + RESPAWN_SECONDS * 1000;
+      this.all({ t: 'kill', by: s.id, victim: v.id, gun: m.gun, head: h.part === 'head' });
+      if (s.kills >= KILLS_TO_WIN) {
+        this.enter('over', now);
+        return;
+      }
+    }
+  }
+
+  tick(now: number): void {
+    const dt = Math.min(0.5, (now - (this.last || now)) / 1000);
+    this.last = now;
+    for (const [id, p] of this.players) if (now - p.windowAt > SILENCE_MS) this.leave(id);
+    if (this.phase === 'count' && this.ready().length < 2) this.enter('training', now, false);
+    else if (this.phase === 'play' && this.ready().length < 2) this.enter('over', now);
+    else if (this.ends && now >= this.ends) this.enter(this.phase === 'count' ? 'play' : this.phase === 'play' ? 'over' : 'training', now);
+    for (const p of this.players.values()) {
+      const s = p.state;
+      if (!p.ready) continue;
+      if (!s.alive && p.respawnAt && now >= p.respawnAt && this.phase !== 'over') this.spawn(p, now);
+      if (s.alive && s.hp < MAX_HEALTH && now - p.hurtAt > REGEN_DELAY * 1000) s.hp = Math.min(MAX_HEALTH, s.hp + REGEN_PER_SECOND * dt);
+    }
+    this.all({ t: 'state', now, players: this.states() });
+  }
+
+  private enter(phase: MatchPhase, now: number, fresh = true): void {
+    this.phase = phase;
+    const seconds = { training: 0, count: COUNT_SECONDS, play: MATCH_SECONDS, over: BREAK_SECONDS }[phase];
+    this.ends = seconds ? now + seconds * 1000 : 0;
+    const best = this.ready().sort((a, b) => b.state.kills - a.state.kills || a.state.deaths - b.state.deaths)[0];
+    this.all({ t: 'phase', phase, ends: this.ends, ...(phase === 'over' && best ? { winner: best.state.id } : {}) });
+    if (!fresh || (phase !== 'play' && phase !== 'training')) return;
+    this.broken.clear();
+    for (const p of this.ready()) {
+      p.state.alive = false;
+      p.state.kills = p.state.deaths = 0;
+    }
+    for (const p of this.ready()) this.spawn(p, now);
+  }
+
+  private spawn(p: Player, now: number): void {
+    const others = this.ready().filter((o) => o !== p && o.state.alive);
+    const spots = this.phase === 'play' || this.phase === 'over' ? map.spawns : TRAINING_SPAWNS.map(([x, z]) => [x, z, 0]);
+    // Far from everyone in a match; just not on top of anyone in training.
+    let best = spots[0];
+    let score = -1;
+    for (const spot of spots) {
+      const near = Math.min(30, ...others.map((o) => Math.hypot(o.state.p[0] - spot[0], o.state.p[2] - spot[1])));
+      const v = this.phase === 'play' ? near + Math.random() * 6 : near >= 0.8 ? 1 : 0;
+      if (v > score) [best, score] = [spot, v];
+    }
+    const s = p.state;
+    s.p = [best[0], 0, best[1]];
+    s.yaw = best[2];
+    s.pitch = 0;
+    s.hp = MAX_HEALTH;
+    s.alive = true;
+    p.past = [{ at: now, p: s.p }];
+    p.movedAt = p.arriving = now;
+    p.respawnAt = 0;
+    p.protectedUntil = this.phase === 'play' ? now + PROTECT_SECONDS * 1000 : 0;
+    this.tell(p, { t: 'spawn', p: s.p, yaw: s.yaw });
+  }
+
+  private positionAt(q: Player, at: number): Vec3 {
+    const { past } = q;
+    for (let i = past.length - 1; i > 0; i--) {
+      const a = past[i - 1];
+      const b = past[i];
+      if (a.at > at) continue;
+      const k = b.at > a.at ? Math.min(1, (at - a.at) / (b.at - a.at)) : 1;
+      return [a.p[0] + (b.p[0] - a.p[0]) * k, 0, a.p[2] + (b.p[2] - a.p[2]) * k];
+    }
+    return past[0]?.p ?? q.state.p;
+  }
+
+  /** Distance to the first wall or whole prop along a ray. */
+  private wall(o: Vec3, d: Vec3): number {
+    let far = 80;
+    for (const [x0, x1, y0, y1, z0, z1, prop] of map.boxes) {
+      if (this.broken.has(prop)) continue;
+      far = rayBox(o, d, [x0, y0, z0], [x1, y1, z1], far) ?? far;
+    }
+    return far;
+  }
+
+  private blocked([x, , z]: Vec3): boolean {
+    return map.boxes.some(([x0, x1, y0, y1, z0, z1, prop]) => y1 > 0.12 && y0 < 1.72 && x > x0 && x < x1 && z > z0 && z < z1 && !this.broken.has(prop));
+  }
+
+  private ready(): Player[] {
+    return [...this.players.values()].filter((p) => p.ready);
+  }
+
+  private states(): PlayerState[] {
+    const r = (v: number): number => Math.round(v * 1000) / 1000;
+    return this.ready().map(({ state: s }) => ({ ...s, p: [r(s.p[0]), 0, r(s.p[2])], yaw: r(s.yaw), pitch: r(s.pitch), hp: Math.round(s.hp) }));
+  }
+
+  private tell(p: Player, m: ServerMessage): void {
+    p.send(JSON.stringify(m));
+  }
+
+  private all(m: ServerMessage, except?: Player): void {
+    const text = JSON.stringify(m);
+    for (const p of this.players.values()) if (p.ready && p !== except) p.send(text);
+  }
+}

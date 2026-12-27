@@ -1,0 +1,20 @@
+import assert from 'node:assert/strict';
+import { cleanCareer, isUnlocked, MatchTally, rankFor } from './career';
+
+assert.deepEqual(rankFor(0), { level: 1, title: 'Recruit', into: 0, needed: 300 });
+assert.equal(rankFor(299).level, 1);
+assert.equal(rankFor(300).level, 2);
+assert.equal(rankFor(725).level, 3);
+assert.deepEqual([rankFor(1e9).level, rankFor(1e9).title, rankFor(1e9).needed], [30, 'Director', 0]);
+const c = cleanCareer({ xp: 'lots', kills: 4, history: [null, { kills: -3 }] });
+assert.deepEqual([c.xp, c.kills, c.history.length, c.history[0].kills], [0, 4, 1, 0]);
+assert(isUnlocked(c, 'g17') && !isUnlocked(c, 'ak47'));
+const t = new MatchTally();
+for (let i = 0; i < 6; i++) t.kill(i === 0);
+t.death();
+const r = t.finish(c, 1, 2, '2026-01-01');
+assert.equal(r.xp, 600 + 50 + 100 + 150 + 300);
+assert.equal(c.wins, 1);
+assert.deepEqual(r.unlocked, ['ak47', 'r870']);
+assert.equal(new MatchTally().finish(cleanCareer(null), 1, 2, '').xp, 150, 'no free wins');
+console.log('career: all passed');

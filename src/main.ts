@@ -5,14 +5,20 @@ import { Physics } from './core/Physics';
 import { BodycamRig } from './camera/BodycamRig';
 import { PostProcessing, type MotionBlurSignal } from './camera/PostProcessing';
 import { SoundSynth } from './audio/SoundSynth';
-import { FpsArms, loadPistol } from './weapon/ProceduralPistol';
+import { clonePistol, FpsArms, loadPistol } from './weapon/ProceduralPistol';
 import { Ballistics } from './weapon/Ballistics';
 import { WeaponSystem } from './weapon/WeaponSystem';
 import { KillhouseMap } from './world/KillhouseMap';
 import { SimpleMaterials } from './world/SimpleMaterials';
+import { DeployDesk } from './world/DeployDesk';
 import { loadDummies } from './world/Dummies';
 import { TargetRange } from './world/Targets';
 import { BodycamHUD, type AimStance } from './ui/BodycamHUD';
+import { isUnlocked, UNLOCK_LEVEL } from './net/career';
+import { Session } from './net/Session';
+import { CODE_PATTERN } from './net/shared';
+import { careerPage, multiplayerPage } from './ui/MenuPanels';
+import { NetHud } from './ui/NetHud';
 import { loadGunModels } from './guns';
 import { Gunsmith } from './ui/Gunsmith';
 import { ScopeView } from './ui/ScopeView';
@@ -93,6 +99,7 @@ interface GameContext {
   settings: DebugSettings;
   testMode: boolean;
   gunsmith: Gunsmith;
+  session: Session;
   /** Put a gun in hand; without a loadout its saved one is used. */
   equip(id: GunId, loadout?: Loadout): void;
   popperTotal: number;
@@ -179,6 +186,10 @@ async function main(): Promise<void> {
 
   let game: GameContext | null = null;
   let playing = false;
+  /** Left the start card at least once since the last main menu. */
+  let started = false;
+  let invited = (query.get('room') ?? '').toUpperCase();
+  if (!CODE_PATTERN.test(invited)) invited = '';
   let lockFallbackTimer = 0;
   let pointerHintShown = false;
   let simpleMaterials: SimpleMaterials | null = null;
@@ -392,7 +403,7 @@ async function main(): Promise<void> {
       input.consumeMouseDelta();
     } else if (!testMode && playing && !input.hasUnlockedInput) {
       playing = false;
-      hud.showPaused();
+      hud.showPaused(game?.session.online ? 'The room goes on without you. You can still be shot.' : undefined);
     }
   };
 
@@ -419,11 +430,59 @@ async function main(): Promise<void> {
     game.gunsmith.open(game.weapon.gunId, () => {
       if (!game) return;
       if (resume) hud.onBegin?.();
-      else hud.showPaused('Loadout saved.', 'Start recording');
+      else if (started) hud.showPaused('Loadout saved.');
+      else hud.showReady();
     });
     if (input.isLocked) input.exitPointerLock();
   }
   hud.onGunsmith = openGunsmith;
+
+  /** Take a gun in hand, unless this match does not allow it yet. */
+  function chooseGun(id: GunId): boolean {
+    if (!game) return false;
+    const { session, weapon } = game;
+    if (session.phase === 'play' && !isUnlocked(session.career, id)) {
+      hud.flashToast(`${GUNS[id].name} unlocks at level ${UNLOCK_LEVEL[id]}`, 'warn');
+      return false;
+    }
+    weapon.equip(id, loadouts.fitted[id]);
+    return true;
+  }
+
+  /** Back to the start card with a fresh range. */
+  function toMainMenu(sub?: string): void {
+    if (!game) return;
+    playing = false;
+    started = false;
+    input.setUnlockedInput(testMode);
+    input.exitPointerLock();
+    game.session.leave();
+    game.targets.resetAll();
+    game.map.breakables.reset(game.physics.position);
+    game.weapon.restock();
+    game.teleport(game.map.spawn.x, game.map.spawn.z);
+    hud.showReady(undefined, sub);
+  }
+
+  hud.onMenu = (what) => {
+    if (!game) return;
+    const { session } = game;
+    if (what === 'settings') toggleDebugPanel();
+    else if (what === 'menu') toMainMenu();
+    else if (what === 'career') hud.page((host) => careerPage(host, session.career, () => hud.page(null)));
+    else {
+      hud.page((host) => multiplayerPage(host, invited, async (code, name, skin) => {
+        void audio.unlock();
+        await session.join(code, name, skin);
+        // Reloading or sharing the address leads back to this room.
+        const url = new URL(window.location.href);
+        url.searchParams.set('room', code);
+        window.history.replaceState(null, '', url);
+        invited = code;
+        hud.onBegin?.();
+      }, () => hud.page(null)));
+    }
+  };
 
   function startFreeMouseMode(): void {
     if (!game || playing) return;
@@ -449,6 +508,11 @@ async function main(): Promise<void> {
   });
 
   function pressReset(g: GameContext): void {
+    if (g.session.online) {
+      // The room puts everyone's range back, ours included.
+      g.session.send({ t: 'reset' });
+      return;
+    }
     g.targets.resetAll();
     g.map.breakables.reset(g.physics.position);
     g.audio.resetClunk();
@@ -468,6 +532,7 @@ async function main(): Promise<void> {
     const pistol = await loadPistol(renderer, (fraction) => {
       hud.setProgress(0.03 + Math.min(1, Math.max(0, fraction)) * 0.42, 'Loading pistol');
     });
+    const sparePistol = clonePistol(pistol);
     hud.setProgress(0.46, 'Loading guns');
     const gunMasks = await loadGunModels(pistol.environment, (f) => hud.setProgress(0.46 + f * 0.17, 'Loading guns'));
     hud.setProgress(0.64, 'Loading dummies');
@@ -497,6 +562,7 @@ async function main(): Promise<void> {
     await nextFrame();
     const map = new KillhouseMap(scene, physics, pistol.environment, anisotropy);
     physics.setSpawn(map.spawn.x, map.spawn.z);
+    const desk = new DeployDesk(scene, physics);
 
     hud.setProgress(0.84, 'Setting targets');
     await nextFrame();
@@ -522,13 +588,17 @@ async function main(): Promise<void> {
       audio,
       targets,
       physics,
-      solids: map.solids,
+      solids: [...map.solids, ...desk.solids],
       breakables: map.breakables,
       environment: pistol.environment,
       onTargetHit: (result) => {
         hud.pushHit(result.label, result.kind, result.knockedNow);
       },
       onReset: () => {
+        if (session.online) {
+          session.send({ t: 'reset' });
+          return;
+        }
         map.breakables.reset(physics.position);
         hud.clearFeed();
         hud.flashToast('Targets reset', 'info');
@@ -542,9 +612,17 @@ async function main(): Promise<void> {
     weapon.onDryFire = () => {
       hud.flashToast('Slide locked — press R to reload', 'warn');
     };
+    const session: Session = new Session({
+      scene, camera, rig, physics, map, targets, ballistics, weapon, audio, dummies, pistol: sparePistol, desk,
+      hud: new NetHud(app),
+      onMatch: () => {
+        if (!isUnlocked(session.career, weapon.gunId)) chooseGun('g17');
+      },
+      onLost: (why) => toMainMenu(why),
+    });
     const gunsmith = new Gunsmith(app, renderer, pistol, loadouts, (id) => {
       saveLoadouts(loadouts, id);
-      weapon.equip(id, loadouts.fitted[id]);
+      chooseGun(id);
     });
     // `?gun=mp5&optic=scope2` overrides the saved loadout for one visit.
     const askedGun = GUN_ORDER.find((g) => g === query.get('gun'));
@@ -604,6 +682,7 @@ async function main(): Promise<void> {
       settings,
       testMode,
       gunsmith,
+      session,
       popperTotal,
       ...testApi,
     };
@@ -648,7 +727,8 @@ async function main(): Promise<void> {
       playing = true;
       hud.hideOverlay();
     } else {
-      hud.showReady('Start recording');
+      hud.showReady();
+      if (invited) hud.onMenu?.('multi');
     }
   } catch (error) {
     console.error('[KILLHOUSE] Boot failed', error);
@@ -660,6 +740,12 @@ async function main(): Promise<void> {
   // Simulation step (only runs while the pointer is captured / test mode)
   // -------------------------------------------------------------------------
   let ammoCrateCooldown = 0;
+
+  function switchGun(g: GameContext, id: GunId): void {
+    if (g.weapon.gunId === id || !chooseGun(id)) return;
+    saveLoadouts(loadouts, id);
+    g.audio.magInsert();
+  }
 
   function stepGame(g: GameContext, dt: number, elapsed: number): void {
     const { rig, physics, weapon, targets, audio, map, ballistics, hud } = g;
@@ -680,7 +766,7 @@ async function main(): Promise<void> {
     const adsReq = weapon.getAdsRequest(input, axes.forward, sprintHeld);
     const adsHeld = adsReq > 0.5;
     // Sprinting is suppressed while aiming down sights or reloading.
-    const wantsSprint = sprintHeld && !adsHeld && !weapon.isReloading;
+    const wantsSprint = sprintHeld && !adsHeld && !weapon.isReloading && !weapon.wantsFire;
 
     physics.update(dt, {
       forward: axes.forward,
@@ -697,16 +783,22 @@ async function main(): Promise<void> {
     });
 
     GUN_ORDER.forEach((id, i) => {
-      if (!input.wasPressed(`Digit${i + 1}`) || weapon.gunId === id) return;
-      weapon.equip(id, loadouts.fitted[id]);
-      saveLoadouts(loadouts, id);
-      audio.magInsert();
+      if (input.wasPressed(`Digit${i + 1}`)) switchGun(g, id);
     });
+    if (input.wheelStep) {
+      const { session } = g;
+      const usable = GUN_ORDER.filter((id) => session.phase !== 'play' || isUnlocked(session.career, id));
+      switchGun(g, usable[(usable.indexOf(weapon.gunId) + input.wheelStep + usable.length) % usable.length]);
+    }
     weapon.update(dt, input);
 
     // Physical reset button: X only works beside the console at the entry bay.
     if (input.wasPressed('KeyX')) {
-      if (targets.isNearResetSwitch(physics.position)) {
+      if (g.session.nearComputer) {
+        if (g.session.online) g.session.send({ t: 'deploy' });
+        else hud.flashToast('Start multiplayer from the main menu first', 'info');
+        audio.uiClick();
+      } else if (g.session.phase !== 'play' && targets.isNearResetSwitch(physics.position)) {
         pressReset(g);
       } else {
         hud.flashToast('Reset console is in the entry bay', 'warn');
@@ -760,12 +852,13 @@ async function main(): Promise<void> {
     const dt = Math.min(rawDt, 0.05);
 
     if (g.gunsmith.isOpen) {
+      g.session.update(dt, 0, false);
       g.gunsmith.render(rawDt);
       input.consumeMouseDelta();
       input.endFrame();
       return;
     }
-    if (input.wasPressed('KeyG') && playing) {
+    if (input.wasPressed('KeyG') && playing && g.session.alive) {
       openGunsmith();
       input.endFrame();
       return;
@@ -840,10 +933,20 @@ async function main(): Promise<void> {
     }
 
     let motion: MotionBlurSignal = ZERO_MOTION;
-    if (playing) {
+    if (playing) started = true;
+    // A room goes on while we are in a menu; only our own hands stop.
+    const running = playing || g.session.online;
+    if (running) {
       elapsed += dt;
+      input.muted = !playing || !g.session.alive;
       stepGame(g, dt, elapsed);
+      input.muted = false;
       motion = g.rig.getMotionBlur();
+      const { fallen } = g.session;
+      if (fallen) {
+        g.camera.position.y -= 1.15 * fallen * fallen;
+        g.camera.rotation.z += 0.9 * fallen * fallen;
+      }
     }
 
     // Portal visibility: draw only the room the camera is in plus rooms seen
@@ -852,9 +955,10 @@ async function main(): Promise<void> {
     const zoneMask = g.map.updateVisibility(g.camera);
     g.targets.setVisibilityMask(zoneMask);
     g.ballistics.setVisibilityMask(zoneMask);
+    g.session.update(dt, zoneMask, playing && input.isDown('Tab'));
 
     renderer.shadowMap.needsUpdate = g.weapon.lightLit && (quality === 'high' || frameIndex++ % 2 === 0);
-    g.post.render(playing ? dt : 0, motion, elapsed);
+    g.post.render(running ? dt : 0, motion, elapsed);
     scopeView.update(g.weapon.scopeBlend, g.weapon.zoom, g.rig.getWeaponLag());
 
     const w = g.weapon;
@@ -879,7 +983,7 @@ async function main(): Promise<void> {
         hits: g.targets.totalHits,
         knocked: g.targets.knockedCount,
         popperTotal: g.popperTotal,
-        nearReset: g.targets.isNearResetSwitch(g.physics.position),
+        prompt: g.session.nearComputer ? (g.session.phase === 'count' ? 'Call off the deployment' : 'Deploy') : g.session.phase !== 'play' && g.targets.isNearResetSwitch(g.physics.position) ? 'Reset targets' : null,
         fps,
       },
       now,

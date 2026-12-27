@@ -94,6 +94,8 @@ interface ResolvedHit extends ProbeHit {
 
 interface Projectile {
   active: boolean;
+  /** Player who fired it, 0 for us. */
+  owner: number;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   muzzle: THREE.Vector3;
@@ -329,6 +331,7 @@ export class Ballistics {
       this.scene.add(tracer);
       this.projectiles.push({
         active: false,
+        owner: 0,
         position: new THREE.Vector3(),
         velocity: new THREE.Vector3(),
         muzzle: new THREE.Vector3(),
@@ -591,7 +594,17 @@ export class Ballistics {
   // Ray queries
   // ---------------------------------------------------------------------------
 
-  private findHit(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number): ResolvedHit | null {
+  /** Let bullets hit something added after the map was built. */
+  addSolid(object: THREE.Object3D): void {
+    this.hitObjects.push(object);
+  }
+
+  removeSolid(object: THREE.Object3D): void {
+    const i = this.hitObjects.indexOf(object);
+    if (i >= 0) this.hitObjects.splice(i, 1);
+  }
+
+  private findHit(origin: THREE.Vector3, direction: THREE.Vector3, maxDistance: number, owner = 0): ResolvedHit | null {
     this.raycaster.set(origin, direction);
     this.raycaster.far = maxDistance;
     const hits = this.raycaster.intersectObjects(this.hitObjects, true);
@@ -601,7 +614,8 @@ export class Ballistics {
       const isReset = this.targets.isResetObject(hit.object);
       const surface = (hit.object.userData.surface as ImpactSurface | undefined) ?? null;
       // Ignore unrecognised children (labels, glow sprites and other helpers).
-      if (targetId === null && !isReset && surface === null) continue;
+      const player = hit.object.userData.player as number | undefined;
+      if (targetId === null && !isReset && surface === null && (player === undefined || player === owner)) continue;
       const normal = hit.face.normal
         .clone()
         .applyMatrix3(this.tmpNormalMatrix.getNormalMatrix(hit.object.matrixWorld))
@@ -645,7 +659,8 @@ export class Ballistics {
    * scales it: near 0 leaves smoke only (suppressed), below 0 draws nothing
    * (every pellet after the first).
    */
-  fire(origin: THREE.Vector3, direction: THREE.Vector3, muzzleWorld: THREE.Vector3, spreadRad = 0, flash = 1): void {
+  /** Returns the direction after spread; the vector is reused by the next call. */
+  fire(origin: THREE.Vector3, direction: THREE.Vector3, muzzleWorld: THREE.Vector3, spreadRad = 0, flash = 1, owner = 0): THREE.Vector3 {
     const p = this.projectiles[this.nextProjectile];
     this.nextProjectile = (this.nextProjectile + 1) % this.projectiles.length;
 
@@ -662,6 +677,7 @@ export class Ballistics {
     }
 
     p.active = true;
+    p.owner = owner;
     p.position.copy(origin);
     p.velocity.copy(dir).multiplyScalar(MUZZLE_SPEED);
     p.muzzle.copy(muzzleWorld);
@@ -676,6 +692,7 @@ export class Ballistics {
       this.spawnMuzzleFlash(muzzleWorld, dir, flash);
       this.shotsFired += 1;
     }
+    return p.velocity;
   }
 
   /** Eject a spent casing from the slide's ejection port. */
@@ -782,7 +799,7 @@ export class Ballistics {
 
           if (segLen > 1e-7) {
             segDir.multiplyScalar(1 / segLen);
-            const hit = this.findHit(prev, segDir, segLen);
+            const hit = this.findHit(prev, segDir, segLen, p.owner);
             if (hit) {
               const impactDistance = baseTraveled + hit.distance;
               const impactTime = baseTime + step * Math.min(1, hit.distance / segLen);
@@ -872,7 +889,16 @@ export class Ballistics {
     const energyJ = 0.5 * BULLET_MASS_KG * speed * speed;
     const dirAtImpact = this.tmpVecC.copy(p.velocity).normalize().clone();
 
-    if (hit.isReset) {
+    if (hit.object.userData.player !== undefined) {
+      // The room decides the damage; this is the puff off the jacket.
+      this.spawnDebris(point, normal, [0x4a4640, 0x6d665c], 8, 0.7);
+      this.spawnSmoke(point, normal, 2, 0xa89c88, 0.4, 0.7);
+      this.audio.impact('rubber', distance);
+      this.finishImpact({ surface: 'target', distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: null });
+      return;
+    }
+
+    if (hit.isReset && !p.owner) {
       this.targets.resetAll();
       this.audio.resetClunk();
       this.audio.resetBeep();
@@ -902,7 +928,7 @@ export class Ballistics {
         this.spawnDebris(point, normal, [0xd9cdb8, 0xb9a98c, 0x4a4640], 12, 0.8);
         this.spawnSmoke(point, normal, 2, 0xa89c88, 0.4, 0.8);
         this.audio.impact('rubber', distance);
-        this.options.onTargetHit?.(result, result.label);
+        if (!p.owner) this.options.onTargetHit?.(result, result.label);
         this.targetHits += 1;
         this.finishImpact({ surface: 'target', distance, speed, energyJ, timeOfFlightMs: timeOfFlight * 1000, targetId: hit.targetId });
         return;
@@ -912,7 +938,7 @@ export class Ballistics {
       this.spawnSmoke(point, normal, 2, 0x77766f, 0.55, 0.85);
       this.spawnImpactLight(point, normal, 0xffb45e, 30 * energyScale, 0.12);
       this.audio.targetPing(distance, result?.kind ?? 'torso', result?.pitchScale ?? 1);
-      if (result) this.options.onTargetHit?.(result, result.label);
+      if (result && !p.owner) this.options.onTargetHit?.(result, result.label);
       this.targetHits += 1;
       this.finishImpact({
         surface: 'target',
@@ -926,7 +952,8 @@ export class Ballistics {
     }
 
     const worldSurface: ImpactSurface = hit.surface ?? 'concrete';
-    const prop = this.options.breakables.hit(hit.object, hit.faceIndex, 1);
+    // Whoever shot it tells everyone what broke.
+    const prop = p.owner ? null : this.options.breakables.hit(hit.object, hit.faceIndex, 1);
     if (prop?.broken) {
       this.breakEffects(prop, point, normal, distance);
       this.options.onWorldHit?.(worldSurface);

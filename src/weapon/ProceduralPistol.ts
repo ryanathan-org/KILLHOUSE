@@ -21,6 +21,16 @@ export interface PistolAsset {
   modelPose: { position: THREE.Vector3; quaternion: THREE.Quaternion; scale: number };
 }
 
+/** Clone the supplied pistol for the bench or another player, away from the one in hand. */
+export function clonePistol(src: PistolAsset): PistolAsset {
+  const root = src.root.clone(true);
+  const find = <T extends THREE.Object3D>(name: string): T => root.getObjectByName(name) as T;
+  return {
+    ...src, root, slide: find('pistol_slide'), magazine: find('pistol_magazine'), triggerPivot: find('trigger_pivot'),
+    muzzle: find('muzzle_anchor'), flashlightLens: find('flashlight_lens_anchor'), laserEmitter: find('laser_emitter_anchor'),
+  };
+}
+
 interface RawPartMeshes {
   slide: THREE.Mesh;
   frame: THREE.Mesh;
@@ -289,6 +299,8 @@ const ARM_CHAIN_L = ['Arm_1L_02', 'Arm_2L_03', 'Hand_1L_04'] as const;
 // bend as the gun moves. Behind the lens, where the open sleeve ends stay hidden.
 const SHOULDER_R = new THREE.Vector3(0.2, -0.16, 0.26);
 const SHOULDER_L = new THREE.Vector3(-0.2, -0.18, 0.2);
+/** Behind a long gun the body turns side on, support shoulder forward. */
+const SHOULDER_L_LONG = new THREE.Vector3(-0.17, -0.27, 0.07);
 // Which way each elbow hangs, camera frame.
 const ELBOW_R = new THREE.Vector3(0.45, -1, 0.1);
 const ELBOW_L = new THREE.Vector3(-0.6, -1, 0.1);
@@ -299,7 +311,7 @@ const MAX_STRETCH = 1.5;
 // Support hand wraps: where the fingers point and where the palm faces (gun
 // frame, -Z forward), then curl per joint in radians.
 const SUPPORT_GRIP = {
-  under: { fwd: new THREE.Vector3(0.62, 0.12, -0.78), palm: new THREE.Vector3(0.35, 0.93, 0), curl: [0.55, 0.75, 0.45], thumb: new THREE.Vector3(0.1, 0.25, -1) },
+  under: { fwd: new THREE.Vector3(0.74, 0.1, -0.66), palm: new THREE.Vector3(0.12, 1, 0), curl: [1.35, 1.5, 0.9], thumb: new THREE.Vector3(-0.1, 0.6, -0.8) },
   vertical: { fwd: new THREE.Vector3(0.1, 0.05, -1), palm: new THREE.Vector3(1, 0, -0.1), curl: [1.0, 1.25, 0.8], thumb: new THREE.Vector3(0.75, 0.1, -0.6) },
   // Pistol: palm on the open grip panel, fingers wrapped over the strong hand's.
   cup: { fwd: new THREE.Vector3(0.12, -0.3, -0.94), palm: new THREE.Vector3(0.98, 0.05, 0.12), curl: [1.2, 1.15, 0.4], thumb: new THREE.Vector3(0.12, 0.1, -1) },
@@ -309,6 +321,31 @@ const SUPPORT_GRIP = {
 } as const;
 /** `last` is wherever the hand was when keepPose() was called. */
 export type SupportGrip = keyof typeof SUPPORT_GRIP | 'last';
+
+/** What the hands close on: a box with rounded corners, weapon-root metres. */
+export interface HoldShape {
+  center: THREE.Vector3;
+  half: THREE.Vector3;
+  round: number;
+}
+/** How the strong hand sits: tipped back by `pitch` and under by `roll` round the trigger for a straight stock, then moved by `shift`. */
+export interface StrongHold {
+  pitch: number;
+  roll: number;
+  shift: THREE.Vector3;
+}
+const PISTOL_GRIP: StrongHold = { pitch: 0, roll: 0, shift: new THREE.Vector3() };
+const TRIGGER_KNUCKLE = new THREE.Vector3(0.02, 0.012, -0.01);
+/** Finger thickness round the joints, and the palm's in front of the hand bones. */
+const FINGER_RADIUS = 0.0065;
+const PALM_DEPTH = 0.022;
+
+function shapeDistance(p: THREE.Vector3, s: HoldShape): number {
+  const x = Math.abs(p.x - s.center.x) - s.half.x + s.round;
+  const y = Math.abs(p.y - s.center.y) - s.half.y + s.round;
+  const z = Math.abs(p.z - s.center.z) - s.half.z + s.round;
+  return Math.hypot(Math.max(x, 0), Math.max(y, 0), Math.max(z, 0)) + Math.min(Math.max(x, y, z), 0) - s.round;
+}
 interface GripPose {
   quat: THREE.Quaternion;
   fwd: THREE.Vector3;
@@ -318,7 +355,7 @@ interface GripPose {
 
 // Strong-hand grip wrist target in gun space: the hand follows the gun through
 // sway, ADS, recoil and the reload drop.
-const ARM_GRIP_WRIST_R = new THREE.Vector3(0.012, -0.026, 0.09);
+export const ARM_GRIP_WRIST_R = new THREE.Vector3(0.012, -0.026, 0.09);
 // Strong palm orientation rolled -0.40 rad onto the right grip panel so the
 // knuckles line up with the grip and the index finger lines up with the trigger.
 const ARM_HAND_QUAT_R = new THREE.Quaternion(0.01748, 0.71092, -0.66287, 0.23429).normalize();
@@ -432,6 +469,10 @@ export class FpsArms {
   private strongPosed = false;
   private readonly grips = new Map<SupportGrip, GripPose>();
   private supportKey = '';
+  private long = false;
+  private readonly strongWrist = ARM_GRIP_WRIST_R.clone();
+  private readonly strongQuat = ARM_HAND_QUAT_R.clone();
+  private readonly strongFwd = ARM_HAND_FWD_R.clone();
   private readonly supportQuat = new THREE.Quaternion();
   private readonly supportFwd = new THREE.Vector3();
   private readonly supportPalm = new THREE.Vector3();
@@ -500,6 +541,17 @@ export class FpsArms {
     return new FpsArms(gltf.scene, environment);
   }
 
+  /** Fit both hands to a gun: `support` is where its free hand holds `shape`. */
+  fit(long: boolean, home: SupportGrip, support: THREE.Vector3, shape: HoldShape | null, strong: StrongHold = PISTOL_GRIP): void {
+    this.long = long;
+    const tip = new THREE.Quaternion().setFromEuler(new THREE.Euler(strong.pitch, 0, strong.roll, 'ZXY'));
+    this.strongWrist.copy(ARM_GRIP_WRIST_R).sub(TRIGGER_KNUCKLE).applyQuaternion(tip).add(TRIGGER_KNUCKLE).add(strong.shift);
+    this.strongQuat.copy(tip).multiply(ARM_HAND_QUAT_R);
+    this.strongFwd.copy(ARM_HAND_FWD_R).applyQuaternion(tip);
+    this.grips.delete(home);
+    this.grip(home, shape, support);
+  }
+
   /** Place the arm mount at the weapon's carry pose. */
   setMount(pos: THREE.Vector3, quat: THREE.Quaternion): void {
     this.root.position.copy(ARM_ROOT_POSITION).applyQuaternion(quat).add(pos);
@@ -513,11 +565,13 @@ export class FpsArms {
    */
   pose(body: THREE.Matrix4, support: THREE.Vector3, from: SupportGrip, to: SupportGrip = from, mix = 0): void {
     this.root.updateWorldMatrix(true, true);
-    this.solveArm(ARM_CHAIN_R, ARM_GRIP_WRIST_R, SHOULDER_R, ELBOW_R, ARM_HAND_QUAT_R, ARM_HAND_FWD_R, body);
     if (!this.strongPosed) {
+      // The finger wrap is described on the pistol grip.
       this.strongPosed = true;
+      this.solveArm(ARM_CHAIN_R, ARM_GRIP_WRIST_R, SHOULDER_R, ELBOW_R, ARM_HAND_QUAT_R, ARM_HAND_FWD_R, body);
       this.poseRightFingers();
     }
+    this.solveArm(ARM_CHAIN_R, this.strongWrist, SHOULDER_R, ELBOW_R, this.strongQuat, this.strongFwd, body);
     const a = this.grip(from);
     const b = this.grip(to);
     const key = `${from}|${to}|${mix.toFixed(4)}`;
@@ -528,8 +582,8 @@ export class FpsArms {
       for (let i = 0; i < a.fingers.length; i++) a.fingers[i].bone.quaternion.slerpQuaternions(a.fingers[i].quat, b.fingers[i].quat, mix);
       this.supportKey = key;
     }
-    const wrist = this.tmpWrist.copy(support).addScaledVector(this.supportFwd, -0.082).addScaledVector(this.supportPalm, -0.03);
-    this.solveArm(ARM_CHAIN_L, wrist, SHOULDER_L, ELBOW_L, this.supportQuat, this.supportFwd, body);
+    const wrist = this.tmpWrist.copy(support).addScaledVector(this.supportFwd, -0.082).addScaledVector(this.supportPalm, -PALM_DEPTH);
+    this.solveArm(ARM_CHAIN_L, wrist, this.long ? SHOULDER_L_LONG : SHOULDER_L, ELBOW_L, this.supportQuat, this.supportFwd, body);
   }
 
   /** Remember the support hand as it is now, so the next hold can blend out of it. */
@@ -540,8 +594,11 @@ export class FpsArms {
     this.supportKey = '';
   }
 
-  /** Hand and finger pose for one hold, solved from the bind pose on first use. */
-  private grip(name: SupportGrip): GripPose {
+  /**
+   * Hand and finger pose for one hold, solved from the bind pose on first use.
+   * With a `shape` held at `support` the fingers close until they touch it.
+   */
+  private grip(name: SupportGrip, shape: HoldShape | null = null, support = new THREE.Vector3()): GripPose {
     const known = this.grips.get(name);
     if (known) return known;
     // Read the open bind-pose hand: finger direction, index-pinky line, palm.
@@ -570,12 +627,9 @@ export class FpsArms {
     this.setRigQuat(wrist, quat);
     this.root.updateMatrixWorld(true);
     const curlAxis = fwd.clone().cross(palm);
-    for (const finger of [2, 3, 4, 5]) {
-      for (let level = 1; level <= 3; level++) {
-        const bone = this.fingerBone('L', finger, level);
-        if (bone) this.rotateInRigSpace(bone, curlAxis, pose.curl[level - 1]);
-      }
-    }
+    // From where the hand is posed to where it holds the gun.
+    const away = support.clone().addScaledVector(fwd, -0.082).addScaledVector(palm, -PALM_DEPTH).sub(ARM_ROOT_POSITION).sub(this.boneRigPoint(wrist, new THREE.Vector3())).add(ARM_ROOT_POSITION);
+    for (const finger of [2, 3, 4, 5]) this.closeFinger(finger, curlAxis, pose.curl, shape, away);
     // Lay the thumb along the gun instead of leaving it in the open bind pose.
     const thumb = [1, 2, 3].map((level) => this.fingerBone('L', 1, level));
     for (let i = 0; i < 2; i++) {
@@ -586,11 +640,39 @@ export class FpsArms {
       const angle = 2 * Math.acos(Math.min(1, turn.w));
       if (angle > 1e-3) this.rotateInRigSpace(bone, new THREE.Vector3(turn.x, turn.y, turn.z).normalize(), angle);
     }
+    if (shape) this.closeFinger(1, new THREE.Vector3().crossVectors(pose.thumb, X_AXIS).normalize(), [0.9, 0.7, 0.6], shape, away);
     const fingers = [...this.bones].filter(([n]) => /^Finger_\d_\dL_/.test(n)).map(([, bone]) => ({ bone, quat: bone.quaternion.clone() }));
     const made: GripPose = { quat, fwd, palm, fingers };
     this.grips.set(name, made);
     this.supportKey = '';
     return made;
+  }
+
+  /** Bend a finger's joints together; each stops once it, or a joint past it, touches `shape`. */
+  private closeFinger(finger: number, axis: THREE.Vector3, most: readonly number[], shape: HoldShape | null, away: THREE.Vector3): void {
+    const first = finger === 1 ? 2 : 1;
+    const bones = [0, 1, 2].map((i) => this.fingerBone('L', finger, first + i));
+    if (bones.some((b) => !b)) return;
+    const joints = [...(bones as THREE.Bone[]), bones[2]!.children[0] as THREE.Bone];
+    if (!shape) {
+      for (let i = 0; i < 3; i++) this.rotateInRigSpace(joints[i], axis, most[i]);
+      return;
+    }
+    const STEPS = 36;
+    const stopped = [false, false, false];
+    const at = joints.map(() => new THREE.Vector3());
+    const p = new THREE.Vector3();
+    for (let step = 0; step < STEPS && !stopped[2]; step++) {
+      for (let i = 0; i < 3; i++) if (!stopped[i]) this.rotateInRigSpace(joints[i], axis, most[i] / STEPS);
+      this.root.updateMatrixWorld(true);
+      joints.forEach((j, i) => this.boneRigPoint(j, at[i]).add(away));
+      for (let i = 0; i < 3; i++) {
+        for (const k of [0.35, 0.7, 1]) {
+          if (shapeDistance(p.lerpVectors(at[i], at[i + 1], k), shape) > FINGER_RADIUS) continue;
+          for (let j = 0; j <= i; j++) stopped[j] = true;
+        }
+      }
+    }
   }
 
   private resetBones(list: readonly THREE.Bone[]): void {

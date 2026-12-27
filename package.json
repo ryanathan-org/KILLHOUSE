@@ -7,7 +7,9 @@
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p server",
+    "rooms": "wrangler dev -c server/wrangler.toml --port 8787",
+    "test": "esbuild server/room.test.ts src/net/career.test.ts --bundle --platform=node --format=esm --outdir=node_modules/.cache/tests --out-extension:.js=.mjs --log-level=warning && node node_modules/.cache/tests/server/room.test.mjs && node node_modules/.cache/tests/src/net/career.test.mjs"
   },
   "dependencies": {
     "three": "^0.180.0"

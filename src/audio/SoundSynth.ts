@@ -2,7 +2,10 @@ export type TargetPingKind = 'gong' | 'torso' | 'popper';
 export type FootstepSurface = 'concrete' | 'plywood' | 'rubber';
 export type ImpactSurface = 'concrete' | 'plywood' | 'rubber' | 'metal';
 
-type WeaponSample = 'shot1' | 'shot2' | 'dryFire' | 'magRelease' | 'magInsert' | 'slideRack' | 'slideForward';
+type WeaponSample = 'shot1' | 'shot2' | 'dryFire' | 'magRelease' | 'magInsert' | 'slideRack' | 'slideForward' | `step${number}`;
+
+/** Recorded footsteps to pick from. */
+const STEPS = 8;
 
 const WEAPON_SAMPLE_FILES: Array<[WeaponSample, string]> = [
   ['shot1', 'audio/g18_shot_1.wav'],
@@ -12,6 +15,8 @@ const WEAPON_SAMPLE_FILES: Array<[WeaponSample, string]> = [
   ['magInsert', 'audio/g18_mag_insert.wav'],
   ['slideRack', 'audio/g18_slide_rack.wav'],
   ['slideForward', 'audio/g18_slide_forward.wav'],
+  // Boots on concrete, cut from one recording (CREDITS.md).
+  ...Array.from({ length: STEPS }, (_, i): [WeaponSample, string] => [`step${i + 1}`, `audio/step_${i + 1}.wav`]),
 ];
 
 /**
@@ -31,6 +36,7 @@ export class SoundSynth {
   private ambientStarted = false;
   private samples: Partial<Record<WeaponSample, AudioBuffer>> = {};
   private shotFlip = 0;
+  private lastStep = 0;
 
   volume = 0.82;
   muted = false;
@@ -325,23 +331,23 @@ export class SoundSynth {
    * bigger guns are synthesized so each keeps its own voice.
    * `loud` under 0.5 = suppressed. `pitch` under 1 = bigger gun.
    */
-  shot(loud = 1, pitch = 1): void {
+  shot(loud = 1, pitch = 1, near = 1): void {
     if (!this.ctx) return;
     // Two cropped takes of the supplied G18 pack, alternating with a touch of
     // random pitch so rapid semi-auto fire never sounds machine-gunned.
     const recorded = loud >= 0.5 && pitch >= 1;
     const rate = (0.975 + Math.random() * 0.05) * pitch;
-    const gain = (0.84 + Math.random() * 0.08) * Math.min(1.25, loud);
+    const gain = (0.84 + Math.random() * 0.08) * Math.min(1.25, loud) * near;
     const first = this.shotFlip++ % 2 === 0;
     if (recorded && ((first ? this.playSample('shot1', gain, rate, 0.1) : this.playSample('shot2', gain, rate, 0.1)) || this.playSample('shot1', gain, rate, 0.1))) {
       return;
     }
     const t = this.now + 0.001;
-    const l = Math.min(1.25, loud);
+    const l = Math.min(1.25, loud) * near;
     const quiet = loud < 0.5;
     const body = 1 / pitch;
     // Supersonic / muzzle crack.
-    this.noiseBurst(t, 0.045, { type: 'highpass', freq: 2800 * pitch, q: 0.7, peak: quiet ? 0.12 : l, wet: 0.35, attack: 0.0008 });
+    this.noiseBurst(t, 0.045, { type: 'highpass', freq: 2800 * pitch, q: 0.7, peak: quiet ? 0.12 * near : l, wet: 0.35, attack: 0.0008 });
     // Mid-band powder body.
     this.noiseBurst(t, 0.15 * body, { type: 'bandpass', freq: 1650 * pitch, freqEnd: 520 * pitch, q: 0.62, peak: 0.95 * l, wet: quiet ? 0.25 : 0.62, attack: quiet ? 0.004 : 0.001 });
     // Low-frequency pressure wave.
@@ -350,8 +356,8 @@ export class SoundSynth {
     // Localized slap from the concrete room.
     if (!quiet) this.noiseBurst(t + 0.012, 0.32 * body, { type: 'bandpass', freq: 720 * pitch, freqEnd: 290 * pitch, q: 0.7, peak: 0.36 * l, wet: 0.9, attack: 0.02 });
     // Action cycling clack under the report.
-    this.noiseBurst(t + 0.028, 0.035, { type: 'bandpass', freq: 3100, q: 2.2, peak: 0.26, wet: 0.18, attack: 0.001 });
-    this.tone('square', 1400, 720, 0.045, 0.12, t + 0.03, 0.15, 0.001, 0.5);
+    this.noiseBurst(t + 0.028, 0.035, { type: 'bandpass', freq: 3100, q: 2.2, peak: 0.26 * near, wet: 0.18, attack: 0.001 });
+    this.tone('square', 1400, 720, 0.045, 0.12 * near, t + 0.03, 0.15, 0.001, 0.5);
   }
 
   dryFire(): void {
@@ -472,10 +478,15 @@ export class SoundSynth {
     }
   }
 
-  footstep(surface: FootstepSurface, sprint: boolean): void {
+  /** `near` 1 = our own feet, less for someone further away. */
+  footstep(surface: FootstepSurface, sprint: boolean, near = 1): void {
     if (!this.ctx) return;
+    // Never the same step twice in a row. Running lands harder and shorter.
+    this.lastStep = ((this.lastStep + Math.floor(Math.random() * (STEPS - 1))) % STEPS) + 1;
+    const loud = near * (sprint ? 0.62 : 0.36) * (0.85 + Math.random() * 0.3) * (surface === 'rubber' ? 0.6 : 1);
+    if (this.playSample(`step${this.lastStep}`, loud, (sprint ? 1.08 : 0.97) * (surface === 'rubber' ? 0.86 : 1) * (0.96 + Math.random() * 0.08), 0.22)) return;
     const t = this.now + 0.001 + Math.random() * 0.01;
-    const gain = (sprint ? 0.34 : 0.22) * (0.85 + Math.random() * 0.3);
+    const gain = near * (sprint ? 0.34 : 0.22) * (0.85 + Math.random() * 0.3);
     const toneSweep = surface === 'rubber' ? 95 : surface === 'plywood' ? 130 : 108;
     this.tone('sine', toneSweep, 48, 0.085, gain * 1.05, t, 0.22, 0.002, 0.5);
     const center = surface === 'concrete' ? 720 : surface === 'plywood' ? 410 : 300;

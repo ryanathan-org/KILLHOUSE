@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { batchSiblings } from '../core/batch';
 import { Spring } from '../core/Spring';
+import type { Body } from './Body';
 import { DUMMY_SPOTS, type DummyModels, type DummyName } from './Dummies';
 import { zoneMaskAt } from './KillhouseMap';
 import type { TargetPingKind } from '../audio/SoundSynth';
@@ -46,7 +47,7 @@ interface TargetRuntime {
   swingZ?: Spring;
   popperSpring?: Spring;
   /** Dummies: falls about its feet, along this axis, after enough damage. */
-  tilt?: { spring: Spring; axis: THREE.Vector3; health: number };
+  tilt?: { spring: Spring; axis: THREE.Vector3; health: number; model: THREE.Object3D; body?: Body };
   knocked: boolean;
   marks: THREE.Mesh[];
   hitCount: number;
@@ -236,15 +237,15 @@ export class TargetRange {
 
   private buildDummy(name: DummyName, models: DummyModels): void {
     const [x, z, yaw] = DUMMY_SPOTS[name];
-    const { skin, hit } = models[name];
+    const { model, body: rigged } = models[name];
     const id = this.targets.length;
     const root = new THREE.Group();
     root.name = `dummy_${name}`;
     root.position.set(x, 0, z);
     const body = new THREE.Group();
     body.userData.targetId = id;
-    skin.rotation.y = hit.rotation.y = yaw;
-    body.add(skin, hit);
+    model.rotation.y = yaw;
+    body.add(model);
     root.add(body);
     this.group.add(root);
     const prop = name === 'imposter';
@@ -253,7 +254,7 @@ export class TargetRange {
       id, label: name.toUpperCase(), kind: 'dummy', root, plateGroup: body, facingGroup: root,
       spec: { kind: 'dummy', x, centerY: 1, z, yaw, paint: 'white', size: 0.4 },
       plateHalfThickness: 0, halfWidth: 0.4, halfHeight: 0.9, isRound: false,
-      tilt: { spring: new Spring(0, 60, 9, 1), axis: new THREE.Vector3(1, 0, 0), health: prop ? Infinity : DUMMY_HEALTH },
+      tilt: { spring: new Spring(0, 60, 9, 1), axis: new THREE.Vector3(1, 0, 0), health: prop ? Infinity : DUMMY_HEALTH, model, body: rigged },
       knocked: false, marks: [], hitCount: 0, pitchScale: 1, zoneMask: zoneMaskAt(x, z),
     };
     this.targets.push(runtime);
@@ -271,7 +272,7 @@ export class TargetRange {
     mark.raycast = () => undefined;
     mark.renderOrder = 2;
     this.group.add(mark);
-    body.attach(mark);
+    (tilt.body?.boneAt(point) ?? tilt.model).attach(mark);
     target.marks.push(mark);
     if (target.marks.length > 24) target.marks.shift()!.removeFromParent();
 

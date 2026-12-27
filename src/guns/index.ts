@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { PistolAsset } from '../weapon/ProceduralPistol';
+import type { HoldShape, PistolAsset, StrongHold } from '../weapon/ProceduralPistol';
 import { buildMuzzle, buildOptic, buildSide } from './attachments';
 import { ATTACHMENTS, GUNS, resolveStats, type GunId, type GunStats, type Loadout } from './catalog';
 import { createGunMaterials, type FinishColors, type GunMaterials } from './kit';
@@ -37,6 +37,9 @@ export interface GunAsset {
   /** How far the magazine slides back per unit it drops. */
   magRake: number;
   verticalGrip: boolean;
+  /** What the support hand closes on; the pistol's hold is posed by hand. */
+  holdShape: HoldShape | null;
+  strongHold?: StrongHold;
   dispose(): void;
 }
 
@@ -180,6 +183,11 @@ export function buildGun(id: BuiltGun, loadout: Loadout, env: THREE.Texture | nu
   // The AUG has its own fold-down front grip.
   const vertical = loadout.underbarrel === 'vgrip' || id === 'aug';
   const hold = loadout.underbarrel === 'vgrip' ? rawToRoot(um[0], um[1] - 0.42, um[2]) : rawToRoot(...pts.support);
+  const [half, bottom, top, round] = pts.guard;
+  const holdShape: HoldShape = vertical
+    ? { center: new THREE.Vector3(0, hold.y, hold.z), half: new THREE.Vector3(0.016, 0.05, 0.016), round: 0.015 }
+    : { center: new THREE.Vector3(0, (bottom + top) / 2, hold.z), half: new THREE.Vector3(half, (top - bottom) / 2, 0.2), round };
+  if (!vertical) hold.y = bottom;
   return {
     id, loadout, stats: resolveStats(id, loadout), root,
     slide, slideTravel: pts.slideTravel, magazine, triggerPivot,
@@ -189,7 +197,8 @@ export function buildGun(id: BuiltGun, loadout: Loadout, env: THREE.Texture | nu
     ejectPort: anchor(root, 'eject', ...pts.eject),
     sightY: rawToRoot(0, sightY, 0).y,
     reticle, hasLight: !!loadout.side, hasLaser: loadout.side === 'combo',
-    long: true, support: hold, magHand: rawToRoot(...pts.magHand), verticalGrip: vertical,
+    long: true, support: hold, magHand: rawToRoot(...pts.magHand), verticalGrip: vertical, holdShape,
+    strongHold: pts.stock && { pitch: pts.stock.pitch, roll: pts.stock.roll, shift: new THREE.Vector3(...pts.stock.shift) },
     boltHand: rawToRoot(...pts.boltHand), magWell: new THREE.Vector3(0, style === 'mag' ? 0.9 : magazine.position.y, pts.magHand[2]), magRake: style === 'mag' ? 0.1 : 0,
     dispose: () => disposeGeometry(root),
   };
@@ -257,7 +266,7 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
     id: 'g17', loadout, stats: resolveStats('g17', loadout), root,
     slide: pistol.slide, slideTravel: 0.36, magazine: pistol.magazine, triggerPivot: pistol.triggerPivot,
     muzzle, flashlightLens: pistol.flashlightLens, laserEmitter: pistol.laserEmitter, ejectPort,
-    sightY, reticle, hasLight: true, hasLaser: true, long: false, support: PISTOL_HOLD.clone(), verticalGrip: false,
+    sightY, reticle, hasLight: true, hasLaser: true, long: false, support: PISTOL_HOLD.clone(), verticalGrip: false, holdShape: null,
     magHand: rawToRoot(0, box.min.y + 0.1, box.min.z + 0.27), boltHand: new THREE.Vector3(),
     magWell: new THREE.Vector3(0, box.max.y, box.max.z - 0.2), magRake: Math.tan(PISTOL.magTilt),
     dispose: () => {

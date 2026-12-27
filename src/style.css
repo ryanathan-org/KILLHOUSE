@@ -1041,3 +1041,107 @@ kbd {
   .gs-parts button span { font-size: 11px; }
   .gs-slots button * { white-space: normal; }
 }
+
+/* ---------------------------------------------------------------------------
+   Start card pages, multiplayer and career
+   ------------------------------------------------------------------------ */
+.overlay-more { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+.overlay-more .overlay-gunsmith { flex: 1; padding: 10px 12px; white-space: nowrap; }
+.overlay-actions .overlay-begin { margin-bottom: 10px; }
+.overlay-begin.is-second { color: #14100a; background: var(--amber); }
+.overlay-begin.is-second:hover:not(:disabled) { background: var(--amber-hot); }
+.overlay:not([data-mode='ready']) .for-ready,
+.overlay:not([data-mode='paused']) .for-paused,
+.overlay[data-mode='loading'] .overlay-more,
+.overlay[data-mode='error'] .overlay-more,
+.overlay[data-mode='ready'] .overlay-load,
+.overlay-page { display: none; }
+.overlay.has-page .overlay-page { display: block; }
+.overlay.has-page :is(.overlay-actions, .overlay-more, .overlay-keys, .overlay-note, .overlay-sub, .overlay-title, .overlay-load) { display: none; }
+
+.overlay-page { margin-top: 18px; font-size: 13px; }
+.overlay-page h2 { margin: 14px 0 10px; font-size: 24px; }
+.overlay-page button { font-family: var(--font-ui); }
+.overlay-page button:focus-visible,
+.overlay-page input:focus-visible { outline: 2px solid var(--amber-hot); outline-offset: 2px; }
+.menu-back { padding: 4px 0; font-size: 13px; color: var(--ink-dim); background: none; border: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.menu-back:hover { color: var(--ink); }
+.menu-field { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 12px; margin: 14px 0; color: var(--ink-dim); }
+.menu-field input { width: 100%; min-width: 0; padding: 10px 12px; font: 600 15px var(--font-ui); color: var(--ink); background: #060708; border: 1px solid var(--line); border-radius: 4px; }
+#net-code { font-family: var(--font-mono); letter-spacing: 0.18em; }
+#net-code::placeholder { font-family: var(--font-ui); letter-spacing: 0; }
+.menu-field input::placeholder { color: var(--ink-faint); font-weight: 400; }
+.menu-row, .menu-pick { display: flex; gap: 8px; }
+.menu-pick button { flex: 1; padding: 10px; font-size: 14px; font-weight: 600; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.menu-pick button[aria-pressed='true'] { color: #14100a; background: var(--amber); border-color: var(--amber); }
+.overlay-page .overlay-begin { margin: 6px 0 0; }
+.menu-status { min-height: 18px; margin: 12px 0 0; color: var(--amber-hot); }
+.menu-note { margin: 10px 0 0; line-height: 1.5; color: var(--ink-dim); }
+.career-bar { height: 6px; overflow: hidden; background: rgba(255, 255, 255, 0.12); border-radius: 3px; }
+.career-bar i { display: block; height: 100%; background: var(--amber); }
+.career-stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 18px 0; color: var(--ink-dim); font-size: 11.5px; }
+.career-stats b { display: block; font-size: 22px; color: var(--ink); }
+.career-guns { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 20px; margin: 0; padding: 0; list-style: none; }
+.career-guns li { display: flex; justify-content: space-between; padding: 6px 0; color: var(--ink-faint); border-bottom: 1px solid var(--line); }
+.career-guns .is-open { color: var(--ink); }
+.career-guns .is-open span { color: var(--green); }
+.career-table { width: 100%; margin-top: 16px; border-collapse: collapse; text-align: left; }
+.career-table th { font-weight: 400; color: var(--ink-dim); }
+.career-table :is(td, th) { padding: 4px 0; font-variant-numeric: tabular-nums; }
+
+.net { position: absolute; inset: 0; z-index: 20; pointer-events: none; font-size: 14px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8); }
+.net[hidden] { display: none; }
+.net-hurt { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 42%, rgba(130, 10, 6, 0.62) 100%); }
+.net-dir { position: absolute; left: 50%; top: 50%; width: 0; height: 0; opacity: 0; transform: rotate(var(--turn, 0)); }
+.net-dir::before { content: ''; position: absolute; left: -46px; top: calc(-1 * min(30vh, 260px)); width: 92px; height: 26px; border-top: 5px solid var(--red); border-radius: 50%; }
+.net-dir.is-on { animation: net-fade 1.4s ease-out; }
+.net-top { padding: 4px 14px 6px; background: rgba(8, 9, 10, 0.55); border-radius: 4px; position: absolute; top: clamp(14px, 2.4vh, 28px); left: 50%; text-align: center; transform: translateX(-50%); }
+.net-top b { display: block; font: 700 22px var(--font-mono); }
+.net-top span { font-size: 12.5px; color: var(--ink-dim); }
+.net-kills { position: absolute; top: 96px; right: 28px; display: grid; gap: 4px; justify-items: end; font-size: 13px; }
+.net-kills > div { padding: 4px 9px; background: rgba(8, 9, 10, 0.6); border-radius: 3px; }
+.net-kills span { color: var(--ink-dim); }
+.net-kills .mine { box-shadow: inset 0 0 0 1px var(--amber); }
+.net-kills .me { box-shadow: inset 0 0 0 1px var(--red); }
+.net-mark { position: absolute; left: 50%; top: 50%; opacity: 0; color: #fff; }
+.net-mark i { position: absolute; width: 10px; height: 2px; margin: -1px -5px; background: currentColor; }
+.net-mark i:nth-child(1) { transform: rotate(45deg) translateX(13px); }
+.net-mark i:nth-child(2) { transform: rotate(135deg) translateX(13px); }
+.net-mark i:nth-child(3) { transform: rotate(225deg) translateX(13px); }
+.net-mark i:nth-child(4) { transform: rotate(315deg) translateX(13px); }
+.net-mark.is-on { animation: net-fade 0.35s ease-out; }
+.net-mark.is-head { color: var(--amber-hot); }
+.net-mark.is-kill { color: var(--red); animation-duration: 0.7s; }
+@keyframes net-fade { from { opacity: 1; } to { opacity: 0; } }
+.net-banner { position: absolute; left: 50%; top: 30%; text-align: center; opacity: 0; transform: translateX(-50%); transition: opacity 0.2s; }
+.net-banner.is-on { opacity: 1; }
+.net-banner b { display: block; font-size: clamp(26px, 3.4vw, 46px); line-height: 1.1; text-wrap: balance; }
+.net-banner span { font-size: 16px; color: var(--ink-dim); }
+.net-hp { position: absolute; left: 50%; bottom: clamp(20px, 3.4vh, 36px); display: flex; align-items: center; gap: 10px; transform: translateX(-50%); }
+.net-hp[hidden] { display: none; }
+.net-hp span { font-size: 12px; color: var(--ink-dim); }
+.net-hp div { width: 180px; height: 6px; overflow: hidden; background: rgba(0, 0, 0, 0.55); border-radius: 3px; }
+.net-hp i { display: block; height: 100%; background: var(--ink); transition: width 0.15s; }
+.net-hp b { min-width: 3ch; font: 700 18px var(--font-mono); }
+.net-hp.is-low i { background: var(--red); }
+.net-hp.is-low b { color: #ff8a80; }
+.net-board { position: absolute; left: 50%; top: 50%; display: none; width: min(560px, 92vw); max-height: 82vh; padding: 20px 24px; overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; transform: translate(-50%, -50%); text-shadow: none; }
+.net-board.is-on { display: flex; flex-direction: column-reverse; }
+.net-board table { width: 100%; border-collapse: collapse; }
+.net-board th { font-size: 12px; font-weight: 400; color: var(--ink-dim); }
+.net-board :is(td, th) { padding: 7px 0; text-align: right; font-variant-numeric: tabular-nums; }
+.net-board :is(td, th):first-child { text-align: left; }
+.net-board .is-me { color: var(--amber-hot); font-weight: 700; }
+.net-result:not(:empty) { padding-bottom: 14px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+.net-result h2 { margin: 0 0 10px; font-size: 28px; }
+.net-result p { display: flex; justify-content: space-between; margin: 4px 0; color: var(--ink-dim); }
+.net-result .is-total, .net-result .is-rank { color: var(--ink); }
+.net-result .career-bar { margin: 6px 0; }
+@media (max-width: 760px) { .career-guns { grid-template-columns: 1fr; } .career-stats { grid-template-columns: repeat(3, 1fr); } }
+
+/* Eight guns in a short window. */
+@media (max-height: 860px) {
+  .gunsmith nav { gap: 4px; }
+  .gunsmith nav button { padding: 5px 10px; }
+  .gunsmith nav button span { font-size: 11px; }
+}

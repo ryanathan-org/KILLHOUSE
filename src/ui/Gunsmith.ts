@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { PistolAsset } from '../weapon/ProceduralPistol';
+import { clonePistol, type PistolAsset } from '../weapon/ProceduralPistol';
 import { buildGun, fitPistol, type GunAsset } from '../guns';
 import { ATTACHMENTS, GUNS, GUN_ORDER, resolveStats, SLOTS, SLOT_LABEL, type GunId, type GunStats, type Loadout, type Slot } from '../guns/catalog';
 import type { SavedLoadouts } from '../guns/loadouts';
@@ -12,16 +12,6 @@ const BARS: readonly { label: string; value: (s: GunStats) => number }[] = [
   { label: 'Movement', value: (s) => (s.mobility - 0.7) / 0.35 },
   { label: 'Quietness', value: (s) => 1 - s.loudness / 1.7 },
 ];
-
-/** Clone the supplied pistol so the bench never touches the one in hand. */
-function clonePistol(src: PistolAsset): PistolAsset {
-  const root = src.root.clone(true);
-  const find = <T extends THREE.Object3D>(name: string): T => root.getObjectByName(name) as T;
-  return {
-    ...src, root, slide: find('pistol_slide'), magazine: find('pistol_magazine'), triggerPivot: find('trigger_pivot'),
-    muzzle: find('muzzle_anchor'), flashlightLens: find('flashlight_lens_anchor'), laserEmitter: find('laser_emitter_anchor'),
-  };
-}
 
 /** Loadout screen: pick a gun, fit parts, see it turn and compare the stats. */
 export class Gunsmith {

@@ -36,11 +36,11 @@ function lerp(a: number, b: number, t: number): number {
 // Two-handed pistol carry (camera-local weaponRoot transform): low right, slightly
 // canted. ADS blends to a square, centred iron-sight picture.
 const HIP_POS = new THREE.Vector3(0.082, -0.072, -0.2);
-const HIP_ROT = { x: 0.0, y: 0.1, z: 0.2 } as const;
+const HIP_ROT = { x: 0.0, y: 0.055, z: 0.2 } as const;
 const ADS_Z = -0.205;
 // Two-handed guns: square to the lens, low right, stock beside the chest.
 const LONG_HIP_POS = new THREE.Vector3(0.092, -0.182, -0.2);
-const LONG_HIP_ROT = { x: 0.012, y: 0.062, z: 0.075 } as const;
+const LONG_HIP_ROT = { x: 0.016, y: 0.04, z: 0.075 } as const;
 const LONG_ADS_Z = -0.185;
 const RAISE_TIME = 0.42;
 const WEAPON_LIGHT = 58;
@@ -96,7 +96,8 @@ export class WeaponSystem {
   dryFires = 0;
   lastShotStrength = 1;
 
-  onShotFired?: () => void;
+  /** Eye position and the direction of every pellet. */
+  onShotFired?: (origin: THREE.Vector3, pellets: [number, number, number][]) => void;
   onDryFire?: () => void;
 
   private readonly camera: THREE.PerspectiveCamera;
@@ -283,6 +284,7 @@ export class WeaponSystem {
     this.def = GUNS[id];
     this.stats = gun.stats;
     this.gunPivot.add(gun.root);
+    this.arms.fit(gun.long, this.homeGrip, gun.support, gun.holdShape, gun.strongHold);
     this.slideBase.copy(gun.slide.position);
     this.magBase.copy(gun.magazine.position);
     this.magBaseQuat.copy(gun.magazine.quaternion);
@@ -343,6 +345,11 @@ export class WeaponSystem {
   /** True while the weapon light needs its shadow map. */
   get lightLit(): boolean {
     return this.spotLight.intensity > 0;
+  }
+
+  /** Trigger pulled: running stops so the gun can come up. */
+  get wantsFire(): boolean {
+    return this.fireBuffer > 0;
   }
 
   get hasLaser(): boolean {
@@ -432,9 +439,10 @@ export class WeaponSystem {
 
     // Buffered semi-auto trigger; automatic guns keep firing while held.
     if (input.wasPressed('Mouse0') || (this.def.auto && this.ammo > 0 && input.isMouseDown(0))) this.fireBuffer = 0.14;
-    else this.fireBuffer = Math.max(0, this.fireBuffer - stepDt);
+    else if (this.rig.sprintBlend < 0.3) this.fireBuffer = Math.max(0, this.fireBuffer - stepDt);
 
-    if (this.fireBuffer > 0 && this.cooldown <= 0 && !this.isReloading) {
+    // Out of a sprint the gun has to come up first.
+    if (this.fireBuffer > 0 && this.cooldown <= 0 && !this.isReloading && this.rig.sprintBlend < 0.3) {
       this.fireBuffer = 0;
       if (this.ammo > 0) {
         this.shoot();
@@ -514,7 +522,7 @@ export class WeaponSystem {
 
   private shoot(): void {
     const origin = this.camera.getWorldPosition(new THREE.Vector3());
-    const direction = this.camera.getWorldDirection(new THREE.Vector3());
+    const direction = this.findAim().clone().sub(origin).normalize();
     const muzzleWorld = this.gun.muzzle.getWorldPosition(new THREE.Vector3());
 
     this.ammo -= 1;
@@ -555,11 +563,12 @@ export class WeaponSystem {
     // Shot patterns do not tighten on the sights, bullets do.
     const base = pellets > 1 ? 0.0011 : lerp(0.0011, 0.00035, ads);
     const spreadRad = base * this.stats.spread + 0.00095 * speedNorm * (1 - 0.45 * ads);
+    const flown: [number, number, number][] = [];
     for (let i = 0; i < pellets; i++) {
-      this.ballistics.fire(origin, direction, muzzleWorld, spreadRad, i === 0 ? this.stats.flash : -1);
+      flown.push(this.ballistics.fire(origin, direction, muzzleWorld, spreadRad, i === 0 ? this.stats.flash : -1).clone().normalize().toArray());
     }
     this.audio.shot(this.stats.loudness, pitch);
-    this.onShotFired?.();
+    this.onShotFired?.(origin, flown);
   }
 
   /** Called once per shot when the slide clears the ejection port. */
@@ -574,6 +583,16 @@ export class WeaponSystem {
   // -------------------------------------------------------------------------
   // Reload state machine
   // -------------------------------------------------------------------------
+
+  /** Every gun full again, for a fresh start. */
+  restock(): void {
+    this.carried.clear();
+    this.equip(this.gun.id, this.gun.loadout);
+    this.carried.clear();
+    this.ammo = this.magazineSize;
+    this.reserve = this.reserveMax;
+    this.slideLocked = false;
+  }
 
   /** Top the reserve back up from an ammo crate. */
   refillReserve(): void {
@@ -678,6 +697,11 @@ export class WeaponSystem {
     mag.visible = this.def.reloadStyle === 'mag' || this.def.reloadStyle === 'swap';
   }
 
+  /** How the support hand holds this gun when it is not busy. */
+  private get homeGrip(): SupportGrip {
+    return !this.gun.long ? 'cup' : this.gun.verticalGrip ? 'vertical' : 'under';
+  }
+
   /** Move the magazine `down` raw units out of its well, tipped by `rock`. */
   private placeMag(down: number, rock: number, side = 0): void {
     const { magazine, magWell, magRake } = this.gun;
@@ -696,7 +720,7 @@ export class WeaponSystem {
    */
   private updateSupportHand(dt: number): THREE.Vector3 {
     const { long, support, magHand, boltHand } = this.gun;
-    const home: SupportGrip = !long ? 'cup' : this.gun.verticalGrip ? 'vertical' : 'under';
+    const home = this.homeGrip;
     const out = this.supportHand.copy(support);
     if (this.def.pump) out.z += (this.slideBase.z - this.gun.slide.position.z) * 0.1;
     const hold = (from: SupportGrip, to: SupportGrip, mix: number): void => {
@@ -899,20 +923,32 @@ export class WeaponSystem {
   // Aiming laser + weapon light
   // -------------------------------------------------------------------------
 
+  /**
+   * Where the next shot lands: down the barrel from the hip, dead centre on the
+   * sights. Shots and the laser both go to this point, so they always agree.
+   */
+  private findAim(probe = true): THREE.Vector3 {
+    const eye = this.camera.getWorldPosition(this.tmpEye);
+    const muzzle = this.weaponRoot.worldToLocal(this.gun.muzzle.getWorldPosition(this.tmpAimPoint));
+    // From beside the grip, because a long barrel can poke through a wall.
+    const start = this.weaponRoot.localToWorld(muzzle.setZ(0));
+    const dir = this.tmpV2.set(0, 0, -1).transformDirection(this.weaponRoot.matrixWorld);
+    const sighted = ramp(this.rig.adsBlend, 0.1, 0.9);
+    start.lerp(eye, sighted);
+    dir.lerp(this.camera.getWorldDirection(this.tmpLaserDir), sighted).normalize();
+    if (probe) this.aimDistance = this.ballistics.probe(start, dir, 60)?.distance ?? 60;
+    return start.addScaledVector(dir, this.aimDistance);
+  }
+
   private updateLaser(): void {
     // No beam/dot while the pistol is dropped or hidden below the frame.
     const beamOn = this.laserOn && this.gun.hasLaser && !this.isReloading && this.raise >= 1 && this.scopeBlend < 0.5;
     this.laser.setEnabled(beamOn);
     if (beamOn) {
-      // Zeroed to the bullets: shots leave along the camera axis, so find what
-      // the next one would hit and run the beam from the emitter to that point.
-      const emitter = this.gun.laserEmitter.getWorldPosition(this.tmpV1);
-      const eye = this.camera.getWorldPosition(this.tmpEye);
-      const aim = this.camera.getWorldDirection(this.tmpV2);
       const probing = this.probeTick++ % this.probeEvery === 0;
-      if (probing) this.aimDistance = this.ballistics.probe(eye, aim, 60)?.distance ?? 60;
-      this.tmpAimPoint.copy(eye).addScaledVector(aim, this.aimDistance);
-      this.tmpLaserDir.copy(this.tmpAimPoint).sub(emitter).normalize();
+      const aim = this.findAim(probing);
+      const emitter = this.gun.laserEmitter.getWorldPosition(this.tmpV1);
+      this.tmpLaserDir.copy(aim).sub(emitter).normalize();
       if (probing) this.laserHit = this.ballistics.probe(emitter, this.tmpLaserDir, 62);
       else this.laserHit?.point.copy(emitter).addScaledVector(this.tmpLaserDir, this.laserHit.distance);
       this.laser.update({ camera: this.camera, elapsed: this.elapsed }, emitter, this.tmpLaserDir, this.laserHit);

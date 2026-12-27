@@ -28,6 +28,7 @@ export class InputManager {
   private readonly keys = new Set<string>();
   private readonly pressed = new Set<string>();
   private readonly buttons = new Set<number>();
+  private wheel = 0;
   private deltaX = 0;
   private deltaY = 0;
   private pointerNx = 0;
@@ -35,6 +36,8 @@ export class InputManager {
   private locked = false;
   private unlockedInput = false;
   private disposed = false;
+  /** Every key, button and mouse move reads as untouched (menus over a live match, or being down). */
+  muted = false;
   /** Whether the browser granted unaccelerated mouse data. */
   rawInput = false;
 
@@ -45,6 +48,7 @@ export class InputManager {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
+    window.addEventListener('wheel', this.handleWheel, { passive: true });
     document.addEventListener('mousemove', this.handleMouseMove);
     document.addEventListener('mousedown', this.handleMouseDown);
     document.addEventListener('mouseup', this.handleMouseUp);
@@ -140,7 +144,7 @@ export class InputManager {
 
   /** Consume accumulated raw mouse movement since the previous call. */
   consumeMouseDelta(): MouseDelta {
-    const delta = { x: this.deltaX, y: this.deltaY };
+    const delta = this.muted ? { x: 0, y: 0 } : { x: this.deltaX, y: this.deltaY };
     this.deltaX = 0;
     this.deltaY = 0;
     return delta;
@@ -151,16 +155,21 @@ export class InputManager {
   }
 
   isDown(code: string): boolean {
-    return this.keys.has(code);
+    return !this.muted && this.keys.has(code);
   }
 
   isMouseDown(button: number): boolean {
-    return this.buttons.has(button);
+    return !this.muted && this.buttons.has(button);
+  }
+
+  /** Wheel notches this frame: 1 down, -1 up. */
+  get wheelStep(): number {
+    return this.muted ? 0 : Math.sign(this.wheel);
   }
 
   /** True only on the frame a key or mouse button transitioned down. */
   wasPressed(code: string): boolean {
-    return this.pressed.has(code);
+    return !this.muted && this.pressed.has(code);
   }
 
   /** Movement axes in the conventional -1..1 range. */
@@ -185,6 +194,7 @@ export class InputManager {
   /** Clear per-frame edge state. Call once at the end of every rendered frame. */
   endFrame(): void {
     this.pressed.clear();
+    this.wheel = 0;
   }
 
   dispose(): void {
@@ -193,6 +203,7 @@ export class InputManager {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
+    window.removeEventListener('wheel', this.handleWheel);
     document.removeEventListener('mousemove', this.handleMouseMove);
     document.removeEventListener('mousedown', this.handleMouseDown);
     document.removeEventListener('mouseup', this.handleMouseUp);
@@ -202,8 +213,13 @@ export class InputManager {
     this.element.removeEventListener('mouseleave', this.handleMouseLeave);
   }
 
+  private readonly handleWheel = (event: WheelEvent): void => {
+    if (this.locked || event.target === this.element) this.wheel += event.deltaY;
+  };
+
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
-    if (event.code === 'Escape') return;
+    // Typing a name or room code is not playing.
+    if (event.code === 'Escape' || event.target instanceof HTMLInputElement) return;
     if (!this.keys.has(event.code)) {
       this.pressed.add(event.code);
     }

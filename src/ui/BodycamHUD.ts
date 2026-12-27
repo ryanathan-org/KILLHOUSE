@@ -16,7 +16,8 @@ export interface HudFrame {
   hits: number;
   knocked: number;
   popperTotal: number;
-  nearReset: boolean;
+  /** What X does here, or null. */
+  prompt: string | null;
   fps: number;
 }
 
@@ -44,7 +45,7 @@ const TEMPLATE = /* html */ `
     <div class="hud-toast" id="hud-toast"></div>
 
     <div class="hud-reset" id="hud-reset">
-      <kbd>X</kbd><span>Reset targets</span>
+      <kbd>X</kbd><span id="hud-prompt"></span>
     </div>
 
     <footer class="hud-bottom">
@@ -102,8 +103,15 @@ const TEMPLATE = /* html */ `
 
       <div class="overlay-actions">
         <button class="overlay-begin" id="overlay-begin" type="button" disabled>Loading</button>
-        <button class="overlay-gunsmith" id="overlay-gunsmith" type="button" disabled>Customise guns</button>
+        <button class="overlay-begin is-second for-ready" id="overlay-multi" type="button">Multiplayer</button>
       </div>
+      <div class="overlay-more">
+        <button class="overlay-gunsmith" id="overlay-gunsmith" type="button" disabled>Customise guns</button>
+        <button class="overlay-gunsmith for-ready" id="overlay-career" type="button">Career</button>
+        <button class="overlay-gunsmith" id="overlay-settings" type="button">Settings</button>
+        <button class="overlay-gunsmith for-paused" id="overlay-menu" type="button">Main menu</button>
+      </div>
+      <div class="overlay-page" id="overlay-page"></div>
 
       <div class="overlay-keys">
         <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>Move</span></div>
@@ -112,11 +120,12 @@ const TEMPLATE = /* html */ `
         <div><kbd>RMB</kbd><span>Aim down sights</span></div>
         <div><kbd>R</kbd><span>Reload</span></div>
         <div><kbd>F</kbd><span>Weapon light / laser</span></div>
-        <div><kbd>1</kbd>-<kbd>5</kbd><span>Switch gun</span></div>
+        <div><kbd>1</kbd>-<kbd>8</kbd><span>or wheel, switch gun</span></div>
         <div><kbd>G</kbd><span>Gunsmith</span></div>
         <div><kbd>Q</kbd><kbd>E</kbd><span>Lean</span></div>
         <div><kbd>Shift</kbd><span>Sprint</span></div>
-        <div><kbd>X</kbd><span>Reset targets at console</span></div>
+        <div><kbd>X</kbd><span>Use console or computer</span></div>
+        <div><kbd>Tab</kbd><span>Scoreboard (multiplayer)</span></div>
         <div><kbd>\`</kbd><span>Settings menu (also H)</span></div>
         <div><kbd>P</kbd><span>Potato mode (low graphics)</span></div>
       </div>
@@ -134,6 +143,8 @@ export class BodycamHUD {
   onBegin?: () => void;
   onCycleQuality?: () => void;
   onGunsmith?: () => void;
+  /** The start card's other buttons. */
+  onMenu?: (what: 'multi' | 'career' | 'settings' | 'menu') => void;
 
   private readonly hud: HTMLElement;
   private readonly overlay: HTMLElement;
@@ -193,6 +204,7 @@ export class BodycamHUD {
     this.note = this.el('overlay-note');
     this.gunsmithButton = this.el<HTMLButtonElement>('overlay-gunsmith');
     this.gunsmithButton.addEventListener('click', () => this.onGunsmith?.());
+    for (const what of ['multi', 'career', 'settings', 'menu'] as const) this.el(`overlay-${what}`).addEventListener('click', () => this.onMenu?.(what));
     this.gunEl = this.el('hud-gun');
 
     this.timeEl = this.el('hud-time');
@@ -232,6 +244,14 @@ export class BodycamHUD {
     });
   }
 
+  /** Swap the start card for a page the caller fills, or back with null. */
+  page(fill: ((host: HTMLElement) => void) | null): void {
+    const host = this.el('overlay-page');
+    host.replaceChildren();
+    this.overlay.classList.toggle('has-page', !!fill);
+    fill?.(host);
+  }
+
   /** Show the active render-quality preset on the HUD chip. */
   setQualityLabel(mode: 'high' | 'balanced' | 'potato'): void {
     const label = mode === 'potato' ? 'Potato' : mode === 'balanced' ? 'Balanced' : 'High';
@@ -258,6 +278,7 @@ export class BodycamHUD {
   }
 
   private showOverlay(mode: 'loading' | 'ready' | 'paused' | 'error'): void {
+    this.page(null);
     this.mode = mode;
     this.overlay.dataset.mode = mode;
     this.overlay.classList.remove('is-hidden');
@@ -281,7 +302,7 @@ export class BodycamHUD {
     if (message) this.setText(this.loadMsg, message);
   }
 
-  showReady(beginLabel = 'Start recording', sub = 'Live-fire training range'): void {
+  showReady(beginLabel = 'Single player', sub = 'Live-fire training range'): void {
     this.showOverlay('ready');
     this.overlayTitle.textContent = 'Killhouse 03';
     this.setText(this.overlaySub, sub);
@@ -418,7 +439,8 @@ export class BodycamHUD {
     this.setText(this.hitsEl, String(frame.hits));
     this.setText(this.knockedEl, `${frame.knocked}/${frame.popperTotal}`);
     this.knockedEl.classList.toggle('is-alert', frame.popperTotal > 0 && frame.knocked >= frame.popperTotal);
-    this.resetEl.classList.toggle('is-visible', frame.nearReset && !reloading);
+    if (frame.prompt) this.setText(this.el('hud-prompt'), frame.prompt);
+    this.resetEl.classList.toggle('is-visible', !!frame.prompt && !reloading);
 
     for (let i = this.feed.length - 1; i >= 0; i--) {
       const entry = this.feed[i];

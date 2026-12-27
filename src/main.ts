@@ -1,0 +1,748 @@
+import * as THREE from 'three';
+import './style.css';
+import { InputManager } from './core/InputManager';
+import { Physics } from './core/Physics';
+import { BodycamRig } from './camera/BodycamRig';
+import { PostProcessing, type MotionBlurSignal } from './camera/PostProcessing';
+import { SoundSynth } from './audio/SoundSynth';
+import { FpsArms, loadPistol } from './weapon/ProceduralPistol';
+import { Ballistics } from './weapon/Ballistics';
+import { WeaponSystem } from './weapon/WeaponSystem';
+import { KillhouseMap } from './world/KillhouseMap';
+import { TargetRange } from './world/Targets';
+import { BodycamHUD, type AimStance } from './ui/BodycamHUD';
+import { DebugPanel, DEFAULT_DEBUG_SETTINGS, type DebugSettings, type QualityPreset } from './ui/DebugPanel';
+
+const QUALITY_KEY = 'killhouse.quality';
+const QUALITY_ORDER: QualityPreset[] = ['high', 'balanced', 'potato'];
+const QUALITY_LABEL: Record<QualityPreset, string> = { high: 'High', balanced: 'Balanced', potato: 'Potato' };
+
+type QualityChoice = Exclude<QualityPreset, 'potato'>;
+
+function loadQuality(): QualityPreset {
+  try {
+    const saved = window.localStorage.getItem(QUALITY_KEY);
+    if (saved === 'high' || saved === 'balanced' || saved === 'potato') return saved;
+  } catch {
+    // Storage can be unavailable in private / sandboxed frames.
+  }
+  return 'high';
+}
+
+function saveQuality(mode: QualityPreset): void {
+  try {
+    window.localStorage.setItem(QUALITY_KEY, mode);
+  } catch {
+    // Ignore: the preset just won't persist between visits.
+  }
+}
+
+interface GameContext {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  rig: BodycamRig;
+  physics: Physics;
+  map: KillhouseMap;
+  targets: TargetRange;
+  ballistics: Ballistics;
+  weapon: WeaponSystem;
+  post: PostProcessing;
+  input: InputManager;
+  audio: SoundSynth;
+  hud: BodycamHUD;
+  debugPanel: DebugPanel;
+  settings: DebugSettings;
+  testMode: boolean;
+  popperTotal: number;
+  /** Test hook: move the player and snap the look direction. */
+  teleport(x: number, z: number, yawRad?: number, pitchRad?: number): void;
+  /** Test hook: snap the aim onto a world point. */
+  aimAt(x: number, y: number, z: number): void;
+  /** Test hook: restore all steel plates. */
+  resetTargets(): void;
+  /** Graphics preset: high (full), balanced (lighter), potato (direct render). */
+  setQuality(mode: QualityPreset, manual?: boolean): void;
+  getQuality(): QualityPreset;
+  /** Current dynamic-resolution multiplier applied on top of the preset. */
+  getRenderScale(): number;
+}
+
+const ZERO_MOTION: MotionBlurSignal = { x: 0, y: 0, amount: 0 };
+
+/**
+ * Device-pixel-ratio caps per preset. Potato mode renders at 0.55x and skips
+ * shadows / post; Balanced at 0.85x with MSAA off; High caps HiDPI at 1.25x.
+ */
+function qualityPixelRatio(mode: QualityPreset): number {
+  const dpr = window.devicePixelRatio || 1;
+  if (mode === 'potato') return Math.min(dpr, 1) * 0.55;
+  if (mode === 'balanced') return Math.min(dpr, 1) * 0.85;
+  return Math.min(dpr, 1.25);
+}
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    window.requestAnimationFrame(() => resolve());
+  });
+}
+
+async function main(): Promise<void> {
+  const app = document.querySelector<HTMLDivElement>('#app');
+  if (!app) throw new Error('KILLHOUSE: #app container is missing');
+
+  const query = new URLSearchParams(window.location.search);
+  const testMode = query.get('autostart') === '1';
+
+  const canvas = document.createElement('canvas');
+  canvas.id = 'viewport';
+  canvas.tabIndex = 0;
+  canvas.setAttribute('role', 'application');
+  canvas.setAttribute('aria-label', 'Killhouse first-person viewport');
+  app.appendChild(canvas);
+
+  const hud = new BodycamHUD(app);
+  hud.showLoading(0.01, 'Starting renderer');
+
+  // Graphics preset state: restored from the last visit, overridable with
+  // P / the HUD chip / the ` settings menu, and auto-stepped down when the
+  // default preset cannot hold a playable frame rate. On top of the presets,
+  // built-in anti-lag continuously trims the render resolution to hold 60 fps.
+  let quality: QualityPreset = loadQuality();
+  let previousQuality: QualityChoice = quality === 'balanced' ? 'balanced' : 'high';
+  let qualityLocked = false;
+  let renderScale = 1;
+  const antiLag = { warm: 0, time: 0, frames: 0, goodWindows: 0 };
+  const autoQuality = { warm: 0, time: 0, frames: 0 };
+  function pixelRatio(): number {
+    return qualityPixelRatio(quality) * renderScale;
+  }
+  function minRenderScale(): number {
+    return quality === 'potato' ? 0.55 : 0.6;
+  }
+
+  const settings: DebugSettings = { ...DEFAULT_DEBUG_SETTINGS };
+  const audio = new SoundSynth();
+  const input = new InputManager(canvas);
+  // `?autostart=1` skips the click-to-capture overlay: play starts directly
+  // with unlocked mouse input.
+  if (testMode) input.setUnlockedInput(true);
+  // While unlocked (autostart, or free-mouse fallback when the host refuses
+  // pointer capture), each viewport click retries pointer capture, so turning
+  // becomes unlimited as soon as the browser grants it. Edge-turn covers the
+  // rest.
+  canvas.addEventListener('mousedown', () => {
+    if (!input.isLocked) input.requestPointerLock();
+  });
+
+  let game: GameContext | null = null;
+  let playing = false;
+  let lockFallbackTimer = 0;
+  let pointerHintShown = false;
+
+  const debugPanel = new DebugPanel(app, settings, (next) => {
+    applySettings(next);
+  });
+  debugPanel.onOpen = () => {
+    // Hand the cursor back to the desktop so the drawer is usable.
+    if (game && playing && !testMode) input.exitPointerLock();
+  };
+
+  let renderer: THREE.WebGLRenderer;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false,
+      alpha: false,
+      stencil: false,
+      depth: true,
+      powerPreference: 'high-performance',
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    hud.showError(`WebGL2 could not be initialised in this browser.\n${detail}`);
+    return;
+  }
+
+  renderer.setPixelRatio(pixelRatio());
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // The composer renders HDR linear into half-float targets; tone mapping and
+  // sRGB encoding happen inside the bodycam shader, so keep the renderer raw.
+  renderer.toneMapping = THREE.NoToneMapping;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.setClearColor(0x040607, 1);
+
+  function applySettings(s: DebugSettings): void {
+    if (!game) return;
+    game.rig.setDeadzoneDegrees(s.deadzone);
+    game.rig.setSpringStiffness(s.stiffness);
+    game.rig.setBobScale(s.bob);
+    game.rig.setBaseFov(s.fov);
+    // Balanced trims the most fill-rate-hungry bodycam effects; potato skips
+    // the composer entirely so only the exposure bias still applies.
+    const balanced = quality === 'balanced';
+    game.post.setParams({
+      fisheye: s.fisheye,
+      chromatic: balanced ? s.chromatic * 0.6 : s.chromatic,
+      vignette: s.vignette,
+      grain: balanced ? s.grain * 0.7 : s.grain,
+      bloom: balanced ? 0 : s.bloom,
+      motionBlur: balanced ? 0 : s.motionBlur,
+      exposureBias: s.exposure,
+      autoExposure: s.autoExposure,
+    });
+  }
+
+  function resizeRenderTargets(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const pr = pixelRatio();
+    renderer.setPixelRatio(pr);
+    renderer.setSize(w, h, false);
+    if (game) {
+      game.camera.aspect = w / h;
+      game.camera.updateProjectionMatrix();
+      game.post.setSize(w, h, pr);
+      game.weapon.setRenderHeight(renderer.domElement.height);
+    }
+  }
+
+  /** Anti-lag: rescale the internal render resolution without touching the preset. */
+  function applyRenderScale(): void {
+    resizeRenderTargets();
+    antiLag.warm = 0;
+    antiLag.time = 0;
+    antiLag.frames = 0;
+    antiLag.goodWindows = 0;
+  }
+
+  function qualityToast(mode: QualityPreset): string {
+    if (mode === 'potato') return 'Potato mode on — 0.55x resolution, no shadows, no post FX (P to undo)';
+    if (mode === 'balanced') return 'Balanced mode — 0.85x resolution, no MSAA, bloom and motion blur off';
+    return 'High quality — full bodycam post FX and shadows';
+  }
+
+  function applyQuality(mode: QualityPreset, announce: boolean, persist = true): void {
+    quality = mode;
+    if (mode !== 'potato') previousQuality = mode;
+    renderScale = 1;
+    autoQuality.warm = 0;
+    autoQuality.time = 0;
+    autoQuality.frames = 0;
+    antiLag.warm = 0;
+    antiLag.time = 0;
+    antiLag.frames = 0;
+    antiLag.goodWindows = 0;
+    if (!game) return;
+    const g = game;
+    renderer.shadowMap.enabled = mode !== 'potato';
+    g.weapon.setQuality(mode);
+    g.ballistics.setQuality(mode);
+    g.map.setQuality(mode);
+    g.targets.setQuality(mode);
+    g.post.setQuality(mode);
+    applySettings(g.settings);
+    resizeRenderTargets();
+    g.hud.setQualityLabel(mode);
+    g.debugPanel.setQuality(mode);
+    if (persist) saveQuality(mode);
+    if (announce) g.hud.flashToast(qualityToast(mode), 'info');
+  }
+
+  function userSetQuality(mode: QualityPreset): void {
+    qualityLocked = true;
+    applyQuality(mode, true);
+  }
+
+  hud.onCycleQuality = () => {
+    if (!game) return;
+    const next = QUALITY_ORDER[(QUALITY_ORDER.indexOf(quality) + 1) % QUALITY_ORDER.length];
+    userSetQuality(next);
+  };
+  debugPanel.onQuality = (mode) => {
+    if (!game) return;
+    qualityLocked = true;
+    applyQuality(mode, true);
+  };
+
+  function toggleDebugPanel(): void {
+    if (debugPanel.isOpen) debugPanel.close();
+    else debugPanel.open();
+  }
+
+  hud.onBegin = () => {
+    // Must happen inside the click gesture for Web Audio + pointer lock.
+    void audio.unlock();
+    if (!game) return;
+    if (testMode) {
+      playing = true;
+      hud.hideOverlay();
+      return;
+    }
+    if (input.isLocked) {
+      playing = true;
+      hud.hideOverlay();
+      return;
+    }
+    input.requestPointerLock();
+    // Some embedded previews neither lock the pointer nor report an error;
+    // give the lock a beat, then continue in free-mouse mode regardless.
+    window.clearTimeout(lockFallbackTimer);
+    lockFallbackTimer = window.setTimeout(() => {
+      if (input.isLocked || playing) return;
+      startFreeMouseMode();
+      if (!pointerHintShown) {
+        pointerHintShown = true;
+        hud.flashToast('Free-mouse mode: park the cursor on an edge to keep turning', 'info');
+      }
+    }, 650);
+  };
+
+  input.onLockChange = (locked: boolean) => {
+    if (!game) return;
+    if (locked) {
+      pointerHintShown = false;
+      if (testMode) {
+        input.consumeMouseDelta();
+        return;
+      }
+      window.clearTimeout(lockFallbackTimer);
+      playing = true;
+      if (debugPanel.isOpen) debugPanel.close();
+      hud.hideOverlay();
+      input.consumeMouseDelta();
+    } else if (!testMode && playing && !input.hasUnlockedInput) {
+      playing = false;
+      hud.showPaused();
+    }
+  };
+
+  input.onLockError = () => {
+    if (!game || input.isLocked) return;
+    // Pointer capture was refused (common inside embedded preview panes).
+    // Keep the session playable: raw mouse look and viewport clicks still
+    // steer and fire, and parking the cursor on a viewport edge keeps the
+    // turn going for full 360s. Only hint once per session.
+    if (!testMode) startFreeMouseMode();
+    if (!pointerHintShown) {
+      pointerHintShown = true;
+      hud.flashToast('Free-mouse mode: park the cursor on an edge to keep turning', 'info');
+    }
+  };
+
+  function startFreeMouseMode(): void {
+    if (!game || playing) return;
+    input.setUnlockedInput(true);
+    playing = true;
+    if (debugPanel.isOpen) debugPanel.close();
+    hud.hideOverlay();
+  }
+
+  window.addEventListener('resize', () => {
+    resizeRenderTargets();
+    autoQuality.warm = 0;
+    autoQuality.time = 0;
+    autoQuality.frames = 0;
+    antiLag.warm = 0;
+    antiLag.time = 0;
+    antiLag.frames = 0;
+    antiLag.goodWindows = 0;
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && playing && !testMode) input.exitPointerLock();
+  });
+
+  function pressReset(g: GameContext): void {
+    g.targets.resetAll();
+    g.audio.resetClunk();
+    g.audio.resetBeep();
+    g.audio.resetMechanism();
+    g.rig.addPositionJolt(0.02, 0.012);
+    g.hud.clearFeed();
+    g.hud.flashToast('Targets reset', 'info');
+  }
+
+  try {
+    // -----------------------------------------------------------------------
+    // Load the supplied G17 GLB (with progress on the boot overlay)
+    // -----------------------------------------------------------------------
+    hud.setProgress(0.03, 'Loading pistol');
+    const pistol = await loadPistol(renderer, (fraction) => {
+      hud.setProgress(0.03 + Math.min(1, Math.max(0, fraction)) * 0.42, 'Loading pistol');
+    });
+    hud.setProgress(0.46, 'Loading arms');
+    const arms = await FpsArms.load(pistol.environment);
+    await nextFrame();
+
+    // -----------------------------------------------------------------------
+    // Scene graph
+    // -----------------------------------------------------------------------
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(96, width / height, 0.025, 70);
+    scene.add(camera);
+
+    const rig = new BodycamRig(camera);
+    const physics = new Physics();
+    const post = new PostProcessing(renderer, scene, camera);
+    post.setSize(width, height, pixelRatio());
+
+    const anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+    hud.setProgress(0.78, 'Building range');
+    await nextFrame();
+    const map = new KillhouseMap(scene, physics, pistol.environment, anisotropy);
+    physics.setSpawn(map.spawn.x, map.spawn.z);
+
+    hud.setProgress(0.84, 'Setting targets');
+    await nextFrame();
+    const targets = new TargetRange(scene, pistol.environment, anisotropy);
+    // Solid reset console so the player walks around it, not through it.
+    physics.addBox(
+      targets.resetSwitchPosition.x - 0.36,
+      targets.resetSwitchPosition.x + 0.36,
+      0,
+      1.5,
+      targets.resetSwitchPosition.z - 0.36,
+      targets.resetSwitchPosition.z + 0.36,
+    );
+    const popperTotal = targets.targets.reduce((count, t) => count + (t.kind === 'popper' ? 1 : 0), 0);
+
+    hud.setProgress(0.88, 'Preparing ballistics');
+    await nextFrame();
+    const ballistics = new Ballistics({
+      scene,
+      camera,
+      audio,
+      targets,
+      physics,
+      solids: map.solids,
+      environment: pistol.environment,
+      onTargetHit: (result) => {
+        hud.pushHit(result.label, result.kind, result.knockedNow);
+      },
+      onReset: () => {
+        hud.clearFeed();
+        hud.flashToast('Targets reset', 'info');
+      },
+    });
+
+    const weapon = new WeaponSystem(scene, camera, rig, physics, audio, ballistics, pistol, arms);
+    weapon.onShotFired = () => {
+      post.kickExposure(0.32 + weapon.lastShotStrength * 0.14);
+    };
+    weapon.onDryFire = () => {
+      hud.flashToast('Slide locked — press R to reload', 'warn');
+    };
+    weapon.syncLightVisuals();
+
+    // -----------------------------------------------------------------------
+    // Debug / test hooks
+    // -----------------------------------------------------------------------
+    const testApi: Pick<GameContext, 'teleport' | 'aimAt' | 'resetTargets' | 'setQuality' | 'getQuality' | 'getRenderScale'> = {
+      teleport(x, z, yawRad = 0, pitchRad = 0) {
+        physics.setSpawn(x, z);
+        rig.reset(yawRad, pitchRad);
+      },
+      aimAt(x, y, z) {
+        const eye = camera.getWorldPosition(new THREE.Vector3());
+        const dx = x - eye.x;
+        const dy = y - eye.y;
+        const dz = z - eye.z;
+        const yaw = Math.atan2(-dx, -dz);
+        const pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        rig.reset(yaw, pitch);
+      },
+      resetTargets() {
+        if (game) pressReset(game);
+      },
+      setQuality(mode, manual = true) {
+        if (manual) qualityLocked = true;
+        applyQuality(mode, false);
+      },
+      getQuality() {
+        return quality;
+      },
+      getRenderScale() {
+        return renderScale;
+      },
+    };
+
+    game = {
+      renderer,
+      scene,
+      camera,
+      rig,
+      physics,
+      map,
+      targets,
+      ballistics,
+      weapon,
+      post,
+      input,
+      audio,
+      hud,
+      debugPanel,
+      settings,
+      testMode,
+      popperTotal,
+      ...testApi,
+    };
+    (window as unknown as { __killhouse?: GameContext }).__killhouse = game;
+
+    // Apply the restored / detected preset before the warm-up render so the
+    // right shader variants are compiled while the loading overlay is up.
+    applyQuality(quality, false, false);
+
+    // Place the camera, arms and weapon once before the shader warm-up.
+    rig.update(1 / 60, physics, { lean: 0, ads: 0, sprinting: false });
+    weapon.update(1 / 60, input);
+    input.consumeMouseDelta();
+    input.endFrame();
+
+    hud.setProgress(0.94, 'Calibrating camera');
+    await nextFrame();
+    // Warm-up render compiles every material/shader before the overlay lifts.
+    post.render(1 / 60, ZERO_MOTION, 0);
+    post.autoExpose.reset(renderer, 1.2);
+
+    if (testMode) {
+      playing = true;
+      hud.hideOverlay();
+    } else {
+      hud.showReady('Start recording');
+    }
+  } catch (error) {
+    console.error('[KILLHOUSE] Boot failed', error);
+    hud.showError(error instanceof Error ? error.message : String(error));
+    return;
+  }
+
+  // -------------------------------------------------------------------------
+  // Simulation step (only runs while the pointer is captured / test mode)
+  // -------------------------------------------------------------------------
+  let ammoCrateCooldown = 0;
+
+  function stepGame(g: GameContext, dt: number, elapsed: number): void {
+    const { rig, physics, weapon, targets, audio, map, ballistics, hud } = g;
+    const mouse = input.consumeMouseDelta();
+    // Unlocked play: the OS cursor stops at a viewport edge, so parking it on
+    // an edge keeps turning instead of dead-ending there. Pointer lock and
+    // injected test deltas bypass this.
+    const edge = input.getEdgeTurn();
+    if (edge.x !== 0 || edge.y !== 0) {
+      const edgeSpeed = 780 * dt;
+      mouse.x += edge.x * edgeSpeed;
+      mouse.y += edge.y * edgeSpeed;
+    }
+    rig.applyLook(mouse.x, mouse.y);
+
+    const axes = input.getMoveAxes();
+    const sprintHeld = input.sprintHeld;
+    const adsReq = weapon.getAdsRequest(input, axes.forward, sprintHeld);
+    const adsHeld = adsReq > 0.5;
+    // Sprinting is suppressed while aiming down sights or reloading.
+    const wantsSprint = sprintHeld && !adsHeld && !weapon.isReloading;
+
+    physics.update(dt, {
+      forward: axes.forward,
+      strafe: axes.strafe,
+      sprint: wantsSprint,
+      speedScale: weapon.getSpeedScale(adsHeld),
+      yaw: rig.getAimYaw(),
+    });
+
+    rig.update(dt, physics, {
+      lean: input.getLeanAxis(),
+      ads: adsReq,
+      sprinting: physics.sprinting,
+    });
+
+    weapon.update(dt, input);
+
+    // Physical reset button: X only works beside the console at the entry bay.
+    if (input.wasPressed('KeyX')) {
+      if (targets.isNearResetSwitch(physics.position)) {
+        pressReset(g);
+      } else {
+        hud.flashToast('Reset console is in the entry bay', 'warn');
+      }
+    }
+
+    if (physics.justStepped) {
+      audio.footstep(map.getFloorSurface(physics.position.x, physics.position.z), physics.sprinting);
+    }
+
+    // Resupply ammo crates scattered through the range: walk up with a
+    // partial reserve to top it back up to 68 rounds.
+    ammoCrateCooldown = Math.max(0, ammoCrateCooldown - dt);
+    if (ammoCrateCooldown <= 0 && weapon.reserve < weapon.reserveMax) {
+      if (map.getNearbyAmmoCrate(physics.position.x, physics.position.z) >= 0) {
+        weapon.refillReserve();
+        ammoCrateCooldown = 3;
+        audio.uiClick();
+        hud.flashToast(`Ammo crate — reserve ${weapon.reserve}`, 'info');
+      }
+    }
+
+    map.update(dt, elapsed, g.camera.position);
+    targets.update(dt, elapsed);
+    ballistics.update(dt);
+  }
+
+  // -------------------------------------------------------------------------
+  // Frame loop: always renders (so pause overlay keeps the frozen frame),
+  // steps the sim only while playing.
+  // -------------------------------------------------------------------------
+  let lastTime = performance.now();
+  let elapsed = 0;
+  let fps = 60;
+  let frameMs = 1000 / 60;
+  let lastExposureEv = 1.2;
+
+  function frame(now: number): void {
+    window.requestAnimationFrame(frame);
+    if (!game) return;
+    const g = game;
+    // Hide the OS cursor while a session is live (free-mouse mode included);
+    // the pause / boot overlays bring it back.
+    canvas.classList.toggle('is-playing', playing);
+
+    const rawDt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.1);
+    lastTime = now;
+    frameMs += (rawDt * 1000 - frameMs) * 0.08;
+    fps = 1000 / Math.max(frameMs, 0.001);
+    const dt = Math.min(rawDt, 0.05);
+
+    if (input.wasPressed('KeyH') || input.wasPressed('Backquote')) toggleDebugPanel();
+    if (input.wasPressed('KeyP')) {
+      userSetQuality(quality === 'potato' ? previousQuality : 'potato');
+    }
+
+    const live = playing && document.visibilityState !== 'hidden';
+
+    // --- Built-in anti-lag 1: dynamic resolution scaling -------------------
+    // Every 0.5 s check the measured frame rate. Below ~53 fps the internal
+    // render resolution steps down (faster if the frame rate collapses), down
+    // to 60% of the preset (55% in potato mode); sustained 59+ fps slowly
+    // climbs back up to the preset's native resolution.
+    if (live) {
+      antiLag.warm += rawDt;
+      if (antiLag.warm > 0.8) {
+        antiLag.time += rawDt;
+        antiLag.frames += 1;
+        if (antiLag.time >= 0.5) {
+          const measured = antiLag.frames / Math.max(antiLag.time, 1e-4);
+          antiLag.time = 0;
+          antiLag.frames = 0;
+          const floor = minRenderScale();
+          if (measured < 53 && renderScale > floor) {
+            renderScale = Math.max(floor, renderScale * (measured < 36 ? 0.82 : 0.9));
+            applyRenderScale();
+          } else if (measured > 59.2 && renderScale < 1) {
+            antiLag.goodWindows += 1;
+            if (antiLag.goodWindows >= 8) {
+              renderScale = Math.min(1, renderScale * 1.06);
+              applyRenderScale();
+            }
+          } else if (measured <= 59.2) {
+            antiLag.goodWindows = 0;
+          }
+        }
+      }
+    } else {
+      antiLag.warm = 0;
+      antiLag.time = 0;
+      antiLag.frames = 0;
+      antiLag.goodWindows = 0;
+    }
+
+    // --- Built-in anti-lag 2: automatic preset step-down -------------------
+    // If the frame rate still cannot hold ~26 fps for a 2 s window (after a
+    // 1.5 s settle), step down one preset and say so. Any manual choice
+    // (P / HUD chip / settings menu) locks this off for the session.
+    if (live) {
+      autoQuality.warm += rawDt;
+      if (autoQuality.warm > 1.5 && !qualityLocked && quality !== 'potato') {
+        autoQuality.time += rawDt;
+        autoQuality.frames += 1;
+        if (autoQuality.time >= 2.0) {
+          const avg = autoQuality.frames / autoQuality.time;
+          autoQuality.time = 0;
+          autoQuality.frames = 0;
+          if (avg < 26) {
+            const next: QualityPreset = quality === 'high' ? 'balanced' : 'potato';
+            applyQuality(next, false);
+            g.hud.flashToast(`Low FPS (${Math.round(avg)}) — switched to ${QUALITY_LABEL[next]} mode. P toggles potato.`, 'info');
+          }
+        }
+      }
+    } else {
+      autoQuality.warm = 0;
+      autoQuality.time = 0;
+      autoQuality.frames = 0;
+    }
+
+    let motion: MotionBlurSignal = ZERO_MOTION;
+    if (playing) {
+      elapsed += dt;
+      stepGame(g, dt, elapsed);
+      motion = g.rig.getMotionBlur();
+    }
+
+    // Portal visibility: draw only the room the camera is in plus rooms seen
+    // through doorways inside the view frustum. Targets and decals follow the
+    // same mask; solids stay raycastable even while hidden so shots resolve.
+    const zoneMask = g.map.updateVisibility(g.camera);
+    g.targets.setVisibilityMask(zoneMask);
+    g.ballistics.setVisibilityMask(zoneMask);
+
+    g.post.render(playing ? dt : 0, motion, elapsed);
+
+    const w = g.weapon;
+    const stance: AimStance = w.isReloading
+      ? 'RELOAD'
+      : g.rig.adsBlend > 0.55
+        ? 'ADS'
+        : g.rig.sprintBlend > 0.45
+          ? 'SPRINT'
+          : 'HIP';
+    g.hud.update(
+      {
+        ammo: w.ammo,
+        magazineSize: w.magazineSize,
+        reserve: w.reserve,
+        flashlightOn: w.flashlightOn,
+        laserOn: w.laserOn,
+        isReloading: w.isReloading,
+        reloadProgress: w.reloadFraction,
+        stance,
+        hits: g.targets.totalHits,
+        knocked: g.targets.knockedCount,
+        popperTotal: g.popperTotal,
+        nearReset: g.targets.isNearResetSwitch(g.physics.position),
+        fps,
+      },
+      now,
+    );
+
+    if (debugPanel.isOpen) {
+      lastExposureEv = g.post.readExposureEv();
+    }
+    debugPanel.setReadout(fps, Number.isFinite(lastExposureEv) ? lastExposureEv : 0, playing ? 'LIVE' : 'PAUSED');
+
+    input.endFrame();
+  }
+
+  lastTime = performance.now();
+  window.requestAnimationFrame(frame);
+}
+
+void main().catch((error: unknown) => {
+  console.error('[KILLHOUSE] Fatal error', error);
+});

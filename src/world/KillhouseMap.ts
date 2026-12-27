@@ -56,6 +56,12 @@ interface Mats {
   ammoCrate: THREE.MeshStandardMaterial;
   oliveMetal: THREE.MeshStandardMaterial;
   ammoLed: THREE.MeshStandardMaterial;
+  stainOil: THREE.MeshStandardMaterial;
+  stainDamp: THREE.MeshStandardMaterial;
+  stainRust: THREE.MeshStandardMaterial;
+  puddle: THREE.MeshStandardMaterial;
+  paper: THREE.MeshStandardMaterial;
+  grilleDark: THREE.MeshStandardMaterial;
 }
 
 interface Gap {
@@ -403,6 +409,135 @@ function createBayTexture(label: string): THREE.CanvasTexture {
   return toColorSpace(tex, true);
 }
 
+type StainKind = 'oil' | 'damp' | 'rust' | 'puddle';
+
+const stainTextureCache = new Map<StainKind, THREE.CanvasTexture>();
+
+function smooth01(a: number, b: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
+function noise2(a: number, b: number): number {
+  const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
+  return v - Math.floor(v);
+}
+
+/**
+ * Procedural surface blemishes for floor and wall decals: glossy oil stains,
+ * matte damp patches with a mineral rim, vertical rust streaks and dark wet
+ * puddles. All are alpha maps; colour is authored in the canvas.
+ */
+function createStainTexture(kind: StainKind): THREE.CanvasTexture {
+  const cached = stainTextureCache.get(kind);
+  if (cached) return cached;
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  const seed = kind === 'oil' ? 3.1 : kind === 'damp' ? 7.7 : kind === 'rust' ? 11.3 : 17.9;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) / size - 0.5;
+      const v = (y + 0.5) / size - 0.5;
+      const r = Math.hypot(u, v) * 2;
+      const ang = Math.atan2(v, u);
+      const n = noise2(Math.floor(x / 3) + seed, Math.floor(y / 3) - seed) * 0.3 + noise2(x, y) * 0.08;
+      let a = 0;
+      let cr = 0;
+      let cg = 0;
+      let cb = 0;
+      if (kind === 'rust') {
+        // Vertical drip streaks running down from the top edge (v = -0.5).
+        const run = v + 0.5;
+        const col = noise2(Math.floor((u + 0.5) * 22) + seed, 1.7);
+        const streak = Math.pow(Math.max(0, 1 - run / (0.25 + col * 0.75)), 1.4) * (0.35 + col * 0.65);
+        const band = smooth01(0.0, 0.07, run) * (1 - smooth01(0.86, 1.0, run));
+        const fadeX = 1 - smooth01(0.3, 0.48, Math.abs(u) + (noise2(Math.floor(y / 6), 4.2) - 0.5) * 0.08);
+        a = Math.min(1, streak * band * fadeX * 0.9);
+        cr = 118 + col * 32;
+        cg = 62 + col * 20;
+        cb = 28 + col * 12;
+      } else {
+        const wob = 1 + 0.16 * Math.sin(ang * 3 + seed) + 0.09 * Math.sin(ang * 5 + seed * 2.3) + 0.05 * Math.sin(ang * 9 + seed * 4.1);
+        const edge = 0.78 * wob;
+        const body = 1 - smooth01(edge - 0.18, edge, r);
+        if (kind === 'oil') {
+          a = Math.max(0, body - n * 0.55) * 0.85;
+          cr = 10;
+          cg = 9;
+          cb = 8;
+        } else if (kind === 'puddle') {
+          a = Math.max(0, body - n * 0.22) * 0.82;
+          cr = 4;
+          cg = 6;
+          cb = 8;
+        } else {
+          const rim = Math.exp(-Math.pow((r - edge * 0.82) / 0.09, 2));
+          const core = 1 - smooth01(edge * 0.2, edge * 0.95, r);
+          cr = 24 + rim * 30;
+          cg = 23 + rim * 25;
+          cb = 20 + rim * 18;
+          a = Math.min(1, (core * 0.5 + rim * 0.34 + body * 0.2) * (0.75 + n * 0.5));
+        }
+      }
+      const i = (y * size + x) * 4;
+      d[i] = Math.round(Math.min(255, cr));
+      d[i + 1] = Math.round(Math.min(255, cg));
+      d[i + 2] = Math.round(Math.min(255, cb));
+      d[i + 3] = Math.round(Math.max(0, Math.min(1, a)) * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.anisotropy = 4;
+  toColorSpace(tex, true);
+  stainTextureCache.set(kind, tex);
+  return tex;
+}
+
+let paperTexture: THREE.CanvasTexture | null = null;
+
+/** Pinned A4 sheet with printed lines for notice boards. */
+function getPaperTexture(): THREE.CanvasTexture {
+  if (paperTexture) return paperTexture;
+  const w = 128;
+  const h = 180;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#cfc8b4';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#2b2d2f';
+  ctx.fillRect(12, 12, 74, 10);
+  ctx.fillStyle = '#7a2c24';
+  ctx.fillRect(12, 30, 44, 6);
+  ctx.fillStyle = 'rgba(30,32,34,0.55)';
+  for (let i = 0; i < 16; i++) {
+    const y = 48 + i * 7.4;
+    const len = 30 + ((i * 37) % 70);
+    ctx.fillRect(12, y, Math.min(len, w - 24), 2);
+  }
+  // Fold shadow + coffee ring.
+  ctx.fillStyle = 'rgba(60,50,38,0.16)';
+  ctx.beginPath();
+  ctx.arc(96, 132, 15, 0, Math.PI * 2);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(60,50,38,0.28)';
+  ctx.stroke();
+  for (let i = 0; i < 90; i++) {
+    ctx.fillStyle = `rgba(40,36,28,${0.03 + noise2(i, 2.2) * 0.06})`;
+    ctx.fillRect(noise2(i, 1.1) * w, noise2(i, 3.3) * h, 2 + noise2(i, 5.7) * 5, 1 + noise2(i, 7.1) * 3);
+  }
+  paperTexture = toColorSpace(new THREE.CanvasTexture(canvas), true);
+  paperTexture.anisotropy = 4;
+  return paperTexture;
+}
+
 let ammoStencilTexture: THREE.CanvasTexture | null = null;
 
 function getAmmoStencilTexture(): THREE.CanvasTexture {
@@ -471,6 +606,7 @@ export class KillhouseMap {
   private readonly rubberRects: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
   private readonly tireGeometry = new THREE.TorusGeometry(0.33, 0.13, 10, 24);
   private readonly cageRingGeometry = new THREE.TorusGeometry(0.17, 0.008, 5, 20);
+  private readonly chainLinkGeometry = new THREE.TorusGeometry(0.028, 0.0075, 5, 10);
   private readonly env: THREE.Texture | null;
 
   constructor(scene: THREE.Scene, physics: Physics, environment?: THREE.Texture | null, anisotropy = 8) {
@@ -514,10 +650,10 @@ export class KillhouseMap {
       roughnessMap: cf.roughnessMap,
       normalScale: new THREE.Vector2(0.8, 0.8),
       color: 0x858a8c,
-      roughness: 0.9,
-      metalness: 0.04,
+      roughness: 0.85,
+      metalness: 0.05,
       envMap: env,
-      envMapIntensity: 0.16,
+      envMapIntensity: 0.22,
     });
     const concreteWall = new THREE.MeshStandardMaterial({
       map: cw.map,
@@ -748,6 +884,53 @@ export class KillhouseMap {
       roughness: 0.4,
       metalness: 0,
     });
+    // Surface blemish decals (shared materials so they batch per zone).
+    const decalBase = {
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    } as const;
+    const stainOil = new THREE.MeshStandardMaterial({
+      ...decalBase,
+      map: createStainTexture('oil'),
+      roughness: 0.22,
+      metalness: 0.12,
+      envMap: env,
+      envMapIntensity: 0.45,
+    });
+    const stainDamp = new THREE.MeshStandardMaterial({
+      ...decalBase,
+      map: createStainTexture('damp'),
+      roughness: 0.94,
+      metalness: 0.02,
+    });
+    const stainRust = new THREE.MeshStandardMaterial({
+      ...decalBase,
+      map: createStainTexture('rust'),
+      roughness: 0.9,
+      metalness: 0.05,
+    });
+    const puddle = new THREE.MeshStandardMaterial({
+      ...decalBase,
+      map: createStainTexture('puddle'),
+      roughness: 0.06,
+      metalness: 0.6,
+      envMap: env,
+      envMapIntensity: 1.15,
+      color: 0xbfd0db,
+    });
+    const paper = new THREE.MeshStandardMaterial({
+      map: getPaperTexture(),
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    const grilleDark = new THREE.MeshStandardMaterial({
+      color: 0x090b0c,
+      roughness: 0.86,
+      metalness: 0.08,
+    });
 
     this.mats = {
       concreteFloor,
@@ -774,6 +957,12 @@ export class KillhouseMap {
       ammoCrate,
       oliveMetal,
       ammoLed,
+      stainOil,
+      stainDamp,
+      stainRust,
+      puddle,
+      paper,
+      grilleDark,
     };
     this.glowTex = toColorSpace(
       (() => {
@@ -810,6 +999,7 @@ export class KillhouseMap {
     this.buildFloorMarks();
     this.buildDeepRange();
     this.buildWings();
+    this.buildRealismDetails();
     this.batchStaticGeometry();
   }
 
@@ -1372,7 +1562,7 @@ export class KillhouseMap {
     const columns: Array<[number, number]> = [
       [-8.9, 10.0],
       [6.6, 9.6],
-      [-9.0, -2.4],
+      [-11.6, -2.3],
       [11.2, -2.4],
       [-6.2, -6.2],
       [-10.6, -9.4],
@@ -1410,9 +1600,9 @@ export class KillhouseMap {
     this.addTireStack(-6.1, 4.25, 4, 2);
     this.addTireStack(11.15, 9.95, 4, 3);
     this.addTireStack(12.05, 9.55, 3, 4);
-    this.addTireStack(-10.4, -2.55, 4, 5);
+    this.addTireStack(-11.8, -0.5, 4, 5);
     this.addTireStack(11.6, 2.42, 4, 6);
-    this.addTireStack(3.45, -9.9, 3, 7);
+    this.addTireStack(2.45, -10.4, 3, 7);
     this.addTireStack(-12.1, -10.15, 4, 8);
     this.addTireStack(11.55, -10.1, 4, 9);
 
@@ -2315,16 +2505,258 @@ export class KillhouseMap {
     this.addFloorLabel('TARGETS', 23.4, -22.4, 1.9, -0.02);
 
     // --- Resupply ammo crates spread through the core + deep range ----------
-    this.addAmmoCrate(-5.8, 8.4, 0.25, true);
+    this.addAmmoCrate(-9.8, 8.6, 0.3, true);
     this.addAmmoCrate(6.3, 5.6, -0.35, true);
     this.addAmmoCrate(-5.5, 0.2, 0.12, true);
     this.addAmmoCrate(6.5, -2.65, 0.2, true);
-    this.addAmmoCrate(-8.9, -4.8, -0.2, true);
+    this.addAmmoCrate(-9.6, -7.4, -0.2, true);
     this.addAmmoCrate(7.9, -5.15, 0.3, true);
     this.addAmmoCrate(1.9, -13.15, 0.05, true);
     this.addAmmoCrate(12.6, -16.9, -0.2, true);
     this.addAmmoCrate(-12.7, -18.4, 0.25, true);
     this.addAmmoCrate(-2.9, -23.7, 0.4, true);
+  }
+
+  // -------------------------------------------------------------------------
+  // Realism pass: surface blemishes, wall fixtures, hanging clutter, cabling
+  // -------------------------------------------------------------------------
+
+  private addStainPlane(
+    kind: StainKind,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    rx: number,
+    ry: number,
+    rz = 0,
+  ): void {
+    const m = this.mats;
+    const mat =
+      kind === 'oil' ? m.stainOil : kind === 'damp' ? m.stainDamp : kind === 'rust' ? m.stainRust : m.puddle;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    // Tiny depth bias along the surface normal keeps decals off z-fighting.
+    mesh.position.set(x, y, z);
+    mesh.rotation.set(rx, ry, rz);
+    this.group.add(mesh);
+  }
+
+  /** Grey steel distribution panel with conduit running up to the ceiling. */
+  private addBreakerPanel(x: number, y: number, z: number, yaw: number, title: string, subtitle: string): void {
+    const m = this.mats;
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    root.rotation.y = yaw;
+    this.group.add(root);
+    // Back plate, door and recessed door skin.
+    this.decoBox(root, 0.6, 0.8, 0.025, 0, 0, 0.012, m.darkSteel, 0.5);
+    this.decoBox(root, 0.53, 0.71, 0.11, 0, 0, 0.07, m.galvanized, 0.8, true);
+    this.decoBox(root, 0.47, 0.63, 0.012, 0, 0, 0.131, m.galvanized, 0.8);
+    this.decoBox(root, 0.018, 0.6, 0.02, 0.248, 0, 0.132, m.darkSteel, 0.4);
+    this.decoBox(root, 0.04, 0.17, 0.04, 0.17, -0.03, 0.15, m.steel, 0.4);
+    for (const hy of [-0.24, 0.24]) {
+      this.decoBox(root, 0.055, 0.085, 0.03, -0.252, hy, 0.13, m.darkSteel, 0.4);
+    }
+    // Breaker handles glimpsed through the door seam.
+    for (let i = 0; i < 5; i++) {
+      this.decoBox(root, 0.035, 0.05, 0.02, -0.2 + i * 0.0, 0, 0, m.grilleDark, 0.3);
+    }
+    // Warning plate.
+    const tex = createSignTexture(title, subtitle, '#d8b258', true);
+    const plateMat = new THREE.MeshStandardMaterial({
+      map: tex,
+      roughness: 0.82,
+      metalness: 0.12,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: tex,
+      emissiveIntensity: 0.06,
+    });
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.12), plateMat);
+    plate.position.set(0, 0.215, 0.139);
+    root.add(plate);
+    // Twin conduits from the panel top into the ceiling + a coupling box.
+    const topLocal = H - y;
+    const runLen = Math.max(0.3, topLocal - 0.39);
+    for (const cx of [-0.16, 0.16]) {
+      const conduit = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, runLen, 8), m.darkSteel);
+      conduit.position.set(cx, 0.39 + runLen / 2, 0.035);
+      root.add(conduit);
+      this.decoBox(root, 0.075, 0.028, 0.06, cx, 0.78, 0.035, m.darkSteel, 0.4);
+      this.decoBox(root, 0.075, 0.028, 0.06, cx, Math.min(topLocal - 0.3, 1.7), 0.035, m.darkSteel, 0.4);
+    }
+    this.decoBox(root, 0.22, 0.16, 0.09, 0, Math.min(topLocal - 0.18, 1.92), 0.045, m.galvanized, 0.6);
+  }
+
+  /** Louvred ventilation grille mounted on a wall. */
+  private addVentGrille(x: number, y: number, z: number, yaw: number, w = 0.82, h = 0.46): void {
+    const m = this.mats;
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    root.rotation.y = yaw;
+    this.group.add(root);
+    this.decoBox(root, w, h, 0.02, 0, 0, 0.012, m.grilleDark, 0.5);
+    this.decoBox(root, w + 0.09, 0.05, 0.07, 0, h / 2 + 0.022, 0.033, m.darkSteel, 0.4);
+    this.decoBox(root, w + 0.09, 0.05, 0.07, 0, -h / 2 - 0.022, 0.033, m.darkSteel, 0.4);
+    this.decoBox(root, 0.05, h + 0.09, 0.07, -w / 2 - 0.022, 0, 0.033, m.darkSteel, 0.4);
+    this.decoBox(root, 0.05, h + 0.09, 0.07, w / 2 + 0.022, 0, 0.033, m.darkSteel, 0.4);
+    const slats = Math.max(3, Math.round(h / 0.068));
+    for (let i = 0; i < slats; i++) {
+      const sy = -h / 2 + ((i + 0.5) * h) / slats;
+      const slat = this.decoBox(root, w - 0.03, 0.012, 0.05, 0, sy, 0.036, m.steel, 0.4);
+      slat.rotation.x = -0.62;
+    }
+  }
+
+  /** Pinned-paper notice board (range rules, schedules, safety sheets). */
+  private addNoticeBoard(x: number, y: number, z: number, yaw: number): void {
+    const m = this.mats;
+    const root = new THREE.Group();
+    root.position.set(x, y, z);
+    root.rotation.y = yaw;
+    this.group.add(root);
+    this.decoBox(root, 1.26, 0.94, 0.03, 0, 0, 0.015, m.woodDark, 0.7, true);
+    this.decoBox(root, 1.14, 0.82, 0.022, 0, 0, 0.038, m.plywood, 1.0);
+    this.decoBox(root, 1.32, 0.055, 0.05, 0, 0.48, 0.032, m.woodDark, 0.6);
+    this.decoBox(root, 1.32, 0.055, 0.05, 0, -0.48, 0.032, m.woodDark, 0.6);
+    const sheets: Array<[number, number, number]> = [
+      [-0.37, 0.16, 0.035],
+      [-0.04, 0.18, -0.045],
+      [0.33, 0.14, 0.055],
+      [-0.3, -0.2, -0.03],
+      [0.07, -0.19, 0.04],
+      [0.38, -0.22, -0.055],
+    ];
+    for (let i = 0; i < sheets.length; i++) {
+      const [sx, sy, rz] = sheets[i];
+      const sheet = new THREE.Mesh(new THREE.PlaneGeometry(0.21, 0.297), m.paper);
+      sheet.position.set(sx, sy, 0.052 + i * 0.0009);
+      sheet.rotation.z = rz;
+      root.add(sheet);
+      this.decoBox(root, 0.022, 0.022, 0.02, sx, sy + 0.132, 0.062, i % 2 === 0 ? m.drumRed : m.drumBlue, 0.2);
+    }
+  }
+
+  /** Flush cast-iron floor drain grate. */
+  private addFloorDrain(x: number, z: number): void {
+    const m = this.mats;
+    this.decoBox(this.group, 0.52, 0.012, 0.52, x, 0.006, z, m.darkSteel, 0.5);
+    this.decoBox(this.group, 0.42, 0.014, 0.42, x, 0.007, z, m.grilleDark, 0.5);
+    for (let i = -2; i <= 2; i++) {
+      this.decoBox(this.group, 0.37, 0.016, 0.03, x + i * 0.072, 0.011, z, m.steel, 0.3);
+    }
+    this.decoBox(this.group, 0.45, 0.02, 0.032, x, 0.011, z, m.steel, 0.3);
+  }
+
+  /** Chain hanging from a roof truss, ending in a lifting hook. */
+  private addHangingChain(x: number, z: number, topY: number, links: number, seed: number): void {
+    const m = this.mats;
+    const root = new THREE.Group();
+    root.position.set(x, topY, z);
+    this.group.add(root);
+    for (let i = 0; i < links; i++) {
+      const link = new THREE.Mesh(this.chainLinkGeometry, m.darkSteel);
+      link.position.set(0, -0.03 - i * 0.047, 0);
+      link.rotation.set(0.03 * Math.sin(i + seed), i % 2 === 0 ? 0 : Math.PI / 2, 0);
+      root.add(link);
+    }
+    const hook = new THREE.Mesh(new THREE.TorusGeometry(0.06, 0.012, 6, 14, Math.PI * 1.45), m.darkSteel);
+    hook.position.set(0, -0.05 - links * 0.047, 0);
+    hook.rotation.set(Math.PI / 2, 0.3 + seed, 0.5);
+    root.add(hook);
+  }
+
+  /** Slack cable sagging between two anchor points (segmented polyline). */
+  private addCableRun(a: THREE.Vector3, b: THREE.Vector3, sag: number, segments = 6): void {
+    let prev = a.clone();
+    for (let i = 1; i <= segments; i++) {
+      const t = i / segments;
+      const p = new THREE.Vector3().lerpVectors(a, b, t);
+      p.y -= sag * 4 * t * (1 - t);
+      this.strut(this.group, prev, p, 0.016, 0.016, this.mats.grilleDark);
+      prev = p;
+    }
+  }
+
+  private buildRealismDetails(): void {
+    const m = this.mats;
+    // --- Floor blemishes ---------------------------------------------------
+    // Oil drips under drums, tool chests and crates.
+    this.addStainPlane('oil', 3.85, 0.004, 7.0, 1.35, 1.3, -Math.PI / 2, 0, 0.4);
+    this.addStainPlane('oil', -12.1, 0.004, 3.95, 1.15, 1.05, -Math.PI / 2, 0, 1.1);
+    this.addStainPlane('oil', 11.75, 0.004, 1.05, 1.25, 1.15, -Math.PI / 2, 0, 0.2);
+    this.addStainPlane('oil', 13.25, 0.004, -14.45, 1.5, 1.3, -Math.PI / 2, 0, 0.6);
+    this.addStainPlane('oil', -13.05, 0.004, -21.85, 1.55, 1.4, -Math.PI / 2, 0, 1.6);
+    this.addStainPlane('oil', 12.9, 0.004, -22.95, 1.35, 1.2, -Math.PI / 2, 0, 2.1);
+    this.addStainPlane('oil', 27.85, 0.004, -16.75, 1.15, 1.05, -Math.PI / 2, 0, 0.5);
+    // Dark reflective puddles catching lamp / flashlight specular.
+    this.addStainPlane('puddle', -10.9, 0.0045, -14.75, 2.4, 1.7, -Math.PI / 2, 0, 0.5);
+    this.addStainPlane('puddle', 7.9, 0.0045, -23.3, 2.8, 1.9, -Math.PI / 2, 0, -0.4);
+    this.addStainPlane('puddle', -11.15, 0.0045, -8.65, 1.85, 1.3, -Math.PI / 2, 0, 0.9);
+    this.addStainPlane('puddle', 10.05, 0.0045, 9.55, 1.9, 1.3, -Math.PI / 2, 0, 1.3);
+    this.addStainPlane('puddle', -25.8, 0.0045, -24.0, 1.8, 1.4, -Math.PI / 2, 0, 0.2);
+
+    // --- Wall damp stains --------------------------------------------------
+    this.addStainPlane('damp', -12.992, 1.35, -5.6, 2.2, 1.7, 0, Math.PI / 2, 0.1);
+    this.addStainPlane('damp', 12.992, 1.4, 1.8, 1.85, 1.5, 0, -Math.PI / 2, 0.3);
+    this.addStainPlane('damp', -7.4, 1.3, 10.992, 2.4, 1.8, 0, Math.PI, 0.05);
+    this.addStainPlane('damp', 5.9, 1.2, 3.516, 1.8, 1.5, 0, 0, 0);
+    this.addStainPlane('damp', -0.9, 1.3, -3.516, 2.0, 1.6, 0, Math.PI, 0);
+    this.addStainPlane('damp', -10.6, 1.4, -10.884, 2.0, 1.6, 0, 0, 0);
+    this.addStainPlane('damp', -16.884, 1.4, -18.0, 2.1, 1.7, 0, Math.PI / 2, 0.15);
+    this.addStainPlane('damp', 16.884, 1.45, -18.7, 2.2, 1.7, 0, -Math.PI / 2, 0.1);
+    this.addStainPlane('damp', -11.4, 1.3, -11.116, 1.7, 1.5, 0, Math.PI, 0.05);
+    this.addStainPlane('damp', -19.3, 1.4, -11.116, 1.8, 1.5, 0, Math.PI, 0);
+    this.addStainPlane('damp', 26.5, 1.4, -11.116, 1.9, 1.55, 0, Math.PI, -0.05);
+
+    // --- Rust streaks under pipes, conduits and roof leaks ------------------
+    this.addStainPlane('rust', -12.992, 2.45, -4.2, 0.55, 1.2, 0, Math.PI / 2, 0);
+    this.addStainPlane('rust', 12.992, 2.5, -5.0, 0.6, 1.2, 0, -Math.PI / 2, 0);
+    this.addStainPlane('rust', -16.884, 2.42, -21.5, 0.6, 1.3, 0, Math.PI / 2, 0);
+    this.addStainPlane('rust', 16.884, 2.45, -13.3, 0.55, 1.2, 0, -Math.PI / 2, 0);
+    this.addStainPlane('rust', -24.0, 2.55, -26.992, 0.5, 1.1, 0, 0, 0);
+    this.addStainPlane('rust', 28.992, 2.55, -15.4, 0.5, 1.2, 0, -Math.PI / 2, 0);
+    this.addStainPlane('rust', -11.2, 2.5, 3.526, 0.5, 1.15, 0, 0, 0);
+    this.addStainPlane('rust', 7.0, 2.5, -10.884, 0.55, 1.2, 0, 0, 0);
+
+    // --- Wall fixtures ------------------------------------------------------
+    this.addBreakerPanel(-5.8, 1.48, -3.516, Math.PI, 'DANGER', '400V DISTRIBUTION');
+    this.addBreakerPanel(-16.884, 1.48, -20.85, Math.PI / 2, 'MAIN SWITCH', 'ISOLATE BEFORE SERVICE');
+    this.addBreakerPanel(-26.6, 1.48, -26.992, 0, 'DANGER', 'LIVE CIRCUIT');
+    this.addBreakerPanel(28.992, 1.48, -17.7, -Math.PI / 2, 'SUB PANEL', 'LIGHTING · SOCKETS');
+
+    this.addVentGrille(-16.884, 2.78, -13.1, Math.PI / 2, 0.82, 0.44);
+    this.addVentGrille(6.2, 2.82, 3.516, 0, 0.74, 0.4);
+    this.addVentGrille(-26.0, 2.74, -26.992, 0, 0.8, 0.42);
+    this.addVentGrille(16.884, 2.74, -21.0, -Math.PI / 2, 0.82, 0.44);
+    this.addVentGrille(23.9, 2.74, -11.116, Math.PI, 0.8, 0.42);
+
+    this.addNoticeBoard(-6.4, 1.72, 3.546, 0);
+    this.addNoticeBoard(-13.05, 1.72, -11.146, Math.PI);
+
+    this.addFloorDrain(-4.2, -17.6);
+    this.addFloorDrain(7.6, -20.6);
+    this.addFloorDrain(-22.6, -14.4);
+    this.addFloorDrain(4.1, -6.2);
+
+    this.addExtinguisher(-11.8, 1.15, -11.135, Math.PI);
+    this.addExtinguisher(28.985, 1.15, -12.6, -Math.PI / 2);
+    this.addExtinguisher(-9.4, 1.15, 10.985, Math.PI);
+
+    // --- Overhead clutter: hanging chains, hooks and slack cables ----------
+    this.addHangingChain(-5.6, -14.8, 3.05, 11, 1.3);
+    this.addHangingChain(8.2, -19.6, 3.05, 15, 2.1);
+    this.addHangingChain(-11.4, -24.4, 3.05, 9, 3.7);
+    this.addHangingChain(3.4, -8.4, 3.05, 8, 4.2);
+    this.addHangingChain(-7.1, 4.6, 3.05, 10, 5.4);
+    this.addCableRun(new THREE.Vector3(10.5, 3.02, -14.8), new THREE.Vector3(16.8, 2.66, -17.4), 0.34, 6);
+    this.addCableRun(new THREE.Vector3(2.4, 3.02, -8.4), new THREE.Vector3(4.2, 2.92, -10.84), 0.28, 5);
+    this.addCableRun(new THREE.Vector3(20.1, 3.02, -19.0), new THREE.Vector3(22.2, 2.72, -11.3), 0.4, 7);
+    this.addCableRun(new THREE.Vector3(-20.4, 3.02, -19.0), new THREE.Vector3(-22.6, 2.7, -26.8), 0.42, 7);
+    // A couple of spare pipe sections leaning against walls (materials read).
+    this.strut(this.group, new THREE.Vector3(15.6, 0.04, -25.8), new THREE.Vector3(16.62, 1.65, -25.9), 0.05, 0.05, m.galvanized);
+    this.strut(this.group, new THREE.Vector3(15.4, 0.04, -25.55), new THREE.Vector3(16.56, 1.5, -25.7), 0.04, 0.04, m.darkSteel);
+    this.strut(this.group, new THREE.Vector3(9.0, 0.04, 10.62), new THREE.Vector3(9.9, 1.65, 10.68), 0.045, 0.045, m.galvanized);
   }
 
   /** World-space AABB of a mesh in the map (after `group.updateMatrixWorld`). */

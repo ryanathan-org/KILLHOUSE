@@ -10,6 +10,7 @@ import { createHotCoreTexture } from '../fx/FxTextures';
 import { LaserSight } from '../fx/LaserSight';
 import { buildGun, fitPistol, rawToRoot, type GunAsset } from '../guns';
 import { GUNS, type GunDef, type GunId, type GunStats, type Loadout } from '../guns/catalog';
+import { DustField, type DustLightState } from '../fx/DustField';
 
 // Slide cycling (seconds after the shot breaks). Blowback snaps the slide to
 // the rear, it dwells at the stop, then the recoil spring accelerates it back
@@ -149,7 +150,6 @@ export class WeaponSystem {
   /** Frames between laser raycasts; the dot is extrapolated in between. */
   private probeEvery = 1;
   private probeTick = 0;
-  private aimDistance = 32;
   private laserHit: ProbeHit | null = null;
   private tip = 0;
   private readonly supportHand = new THREE.Vector3();
@@ -157,6 +157,29 @@ export class WeaponSystem {
   private readonly spotLight: THREE.SpotLight;
   private readonly fillLight: THREE.PointLight;
   private readonly laser: LaserSight;
+  private readonly dust: DustField;
+  private renderHeightPx = 800;
+  private readonly dustFlashPos = new THREE.Vector3();
+  private readonly dustFlashDir = new THREE.Vector3();
+  private readonly dustLaserA = new THREE.Vector3();
+  private readonly dustLaserB = new THREE.Vector3();
+  private readonly dustLaserDir = new THREE.Vector3();
+  private readonly dustCamPrev = new THREE.Vector3();
+  private readonly dustWake = new THREE.Vector3();
+  private readonly dustWakeTarget = new THREE.Vector3();
+  private dustCamInit = false;
+  private readonly dustLight: DustLightState = {
+    flashOn: true,
+    flashPos: new THREE.Vector3(),
+    flashDir: new THREE.Vector3(0, 0, -1),
+    flashColor: new THREE.Color(1, 1, 1),
+    cosInner: 0.996,
+    cosOuter: 0.896,
+    laserOn: true,
+    laserStart: new THREE.Vector3(),
+    laserDir: new THREE.Vector3(0, 0, -1),
+    laserLen: 20,
+  };
   private readonly lensGlow: THREE.Sprite;
   private readonly lensGlowMaterial: THREE.SpriteMaterial;
 
@@ -187,9 +210,8 @@ export class WeaponSystem {
   // Scratch objects.
   private readonly tmpV1 = new THREE.Vector3();
   private readonly tmpV2 = new THREE.Vector3();
-  private readonly tmpEye = new THREE.Vector3();
-  private readonly tmpAimPoint = new THREE.Vector3();
   private readonly tmpLaserDir = new THREE.Vector3();
+  private readonly tmpQuat = new THREE.Quaternion();
   private readonly tmpPortPos = new THREE.Vector3();
   private readonly tmpPortRight = new THREE.Vector3();
   private readonly tmpPortForward = new THREE.Vector3();
@@ -262,6 +284,7 @@ export class WeaponSystem {
 
     // --- Aiming laser (ribbon beam, projected dot, local spot light) ----------
     this.laser = new LaserSight(scene);
+    this.dust = new DustField(scene);
     this.equip('g17', {});
     this.raise = 1;
   }
@@ -341,10 +364,14 @@ export class WeaponSystem {
   // Input-facing queries used by main before rig/physics update
   // -------------------------------------------------------------------------
 
-  getAdsRequest(input: InputManager, forwardInput: number, sprintHeld: boolean): number {
+  /**
+   * Aiming down sights. Holding aim while sprinting breaks the sprint; the
+   * caller resumes sprinting automatically on release if Shift + forward are
+   * still held.
+   */
+  getAdsRequest(input: InputManager, _forwardInput: number, _sprintHeld: boolean): number {
     if (this.isReloading) return 0;
     if (!input.isMouseDown(2)) return 0;
-    if (sprintHeld && forwardInput > 0.5) return 0;
     return 1;
   }
 
@@ -425,6 +452,60 @@ export class WeaponSystem {
     if (this.gun.reticle) this.gun.reticle.visible = this.rig.adsBlend > 0.6;
     // Behind magnified glass the scope view replaces the gun.
     this.gunPivot.visible = this.arms.root.visible = this.scopeBlend < 0.6;
+    this.updateDust(stepDt);
+  }
+
+  /** Called by main whenever the canvas backing-store height changes. */
+  setRenderHeight(px: number): void {
+    if (px > 0) this.renderHeightPx = px;
+  }
+
+  /**
+   * Feed the musty-air dust field: motes flare inside the weapon flashlight
+   * cone and glint red where they drift through the aiming-laser beam.
+   */
+  private updateDust(dt: number): void {
+    this.spotLight.getWorldPosition(this.dustFlashPos);
+    this.spotLight.target.getWorldPosition(this.dustLaserA);
+    this.dustFlashDir.copy(this.dustLaserA).sub(this.dustFlashPos).normalize();
+
+    // Camera velocity creates a soft wake: the cloud lags slightly behind and
+    // individual motes swirl at their own rate (handled in the shader).
+    this.camera.getWorldPosition(this.tmpV1);
+    if (this.dustCamInit) {
+      const invDt = 1 / Math.max(dt, 0.001);
+      this.dustWakeTarget.copy(this.tmpV1).sub(this.dustCamPrev).multiplyScalar(-invDt * 0.055);
+      const wl = this.dustWakeTarget.length();
+      if (wl > 0.45) this.dustWakeTarget.multiplyScalar(0.45 / wl);
+    } else {
+      this.dustWakeTarget.set(0, 0, 0);
+      this.dustCamInit = true;
+    }
+    this.dustCamPrev.copy(this.tmpV1);
+    this.dustWake.lerp(this.dustWakeTarget, 1 - Math.exp(-dt * 5));
+
+    const hasLaser = this.laser.getBeam(this.dustLaserA, this.dustLaserB);
+    this.dustLaserDir.copy(this.dustLaserB).sub(this.dustLaserA);
+    const laserLength = this.dustLaserDir.length();
+    if (laserLength > 1e-4) this.dustLaserDir.multiplyScalar(1 / laserLength);
+    else this.dustLaserDir.set(0, 0, -1);
+
+    const angle = this.spotLight.angle;
+    const penumbra = this.spotLight.penumbra;
+    const state = this.dustLight;
+    state.flashOn = this.lightLit;
+    state.flashPos.copy(this.dustFlashPos);
+    state.flashDir.copy(this.dustFlashDir);
+    state.flashColor.copy(this.spotLight.color);
+    state.cosOuter = Math.cos(angle);
+    state.cosInner = Math.cos(angle * (1 - penumbra));
+    state.laserOn = hasLaser;
+    if (hasLaser) {
+      state.laserStart.copy(this.dustLaserA);
+      state.laserDir.copy(this.dustLaserDir);
+      state.laserLen = laserLength;
+    }
+    this.dust.update(this.camera, this.renderHeightPx, state, this.dustWake, this.elapsed);
   }
 
   // -------------------------------------------------------------------------
@@ -792,22 +873,13 @@ export class WeaponSystem {
     const beamOn = this.laserOn && this.gun.hasLaser && !this.isReloading && this.raise >= 1 && this.scopeBlend < 0.5;
     this.laser.setEnabled(beamOn);
     if (beamOn) {
+      // Physical aiming laser: a straight line along the gun's own muzzle axis,
+      // so it follows hip carry, sway and recoil and meets the sights in ADS.
       const emitter = this.gun.laserEmitter.getWorldPosition(this.tmpV1);
-      const eye = this.camera.getWorldPosition(this.tmpEye);
-      const aimDir = this.camera.getWorldDirection(this.tmpV2);
-      // The laser is zeroed to the sight line: find what the shooter is aiming
-      // at along the eye ray, then fire the beam from the accessory to it.
-      const probing = this.probeTick++ % this.probeEvery === 0;
-      if (probing) {
-        const eyeHit = this.ballistics.probe(eye, aimDir, 46);
-        this.aimDistance = eyeHit ? eyeHit.point.distanceTo(eye) : 32;
-      }
-      this.tmpAimPoint.copy(eye).addScaledVector(aimDir, this.aimDistance);
-      this.tmpLaserDir.copy(this.tmpAimPoint).sub(emitter);
-      if (this.tmpLaserDir.lengthSq() < 1e-4) this.tmpLaserDir.copy(aimDir);
-      this.tmpLaserDir.normalize();
-      if (probing) this.laserHit = this.ballistics.probe(emitter, this.tmpLaserDir, 34);
-      else this.laserHit?.point.copy(this.tmpAimPoint);
+      this.gun.laserEmitter.getWorldQuaternion(this.tmpQuat);
+      this.tmpLaserDir.set(0, 0, 1).applyQuaternion(this.tmpQuat).normalize();
+      if (this.probeTick++ % this.probeEvery === 0) this.laserHit = this.ballistics.probe(emitter, this.tmpLaserDir, 60);
+      else this.laserHit?.point.copy(emitter).addScaledVector(this.tmpLaserDir, this.laserHit.distance);
       this.laser.update({ camera: this.camera, elapsed: this.elapsed }, emitter, this.tmpLaserDir, this.laserHit);
     }
 
@@ -856,5 +928,6 @@ export class WeaponSystem {
     this.fillLight.visible = mode === 'high';
     this.probeEvery = mode === 'high' ? 1 : mode === 'balanced' ? 2 : 3;
     this.laser.setQuality(mode);
+    this.dust.setQuality(mode);
   }
 }

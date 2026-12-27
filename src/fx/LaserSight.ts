@@ -105,6 +105,11 @@ export class LaserSight {
   setQuality(mode: 'high' | 'balanced' | 'potato'): void {
     this.light.visible = mode === 'high';
     this.lowRes = mode === 'potato';
+    // Potato tone maps per material, which washes the red out.
+    for (const m of [this.beamMaterial, this.dotMaterial]) {
+      m.toneMapped = !this.lowRes;
+      m.needsUpdate = true;
+    }
     if (mode !== 'high') this.light.intensity = 0;
   }
 
@@ -126,7 +131,7 @@ export class LaserSight {
     // Clear the aperture housing before the beam becomes visible.
     const apertureClear = 0.04;
     const start = this.start.copy(emitterWorld).addScaledVector(direction, apertureClear);
-    const maxBeam = 28;
+    const maxBeam = 45;
     let length: number;
     if (hit) {
       length = Math.max(0.05, Math.min(maxBeam, hit.distance - apertureClear));
@@ -135,7 +140,9 @@ export class LaserSight {
       length = maxBeam;
       this.end.copy(start).addScaledVector(direction, length);
     }
-    const fade = 1 - THREE.MathUtils.clamp((length - 16) / 14, 0, 0.8);
+    // Beam scatter fades gently with throw but stays visible down the full
+    // length of the deep range hall.
+    const fade = 1 - THREE.MathUtils.clamp((length - 18) / 34, 0, 0.55);
 
     // --- Beam ribbon: billboard around the beam axis, per-end half widths ----
     camera.getWorldPosition(this.cam);
@@ -149,7 +156,7 @@ export class LaserSight {
     // camera and grow gently with distance so it stays a hairline, not a band.
     const camDistStart = this.cam.distanceTo(start);
     const camDistEnd = this.cam.distanceTo(this.end);
-    const boost = this.lowRes ? 2.0 : 1;
+    const boost = this.lowRes ? 7 : 1;
     const wStart = THREE.MathUtils.clamp(camDistStart * 0.00055, 0.0011, 0.02) * boost;
     const wEnd = THREE.MathUtils.clamp(camDistEnd * 0.00072, 0.0014, 0.032) * boost;
     const p = this.beamPositions;
@@ -182,7 +189,7 @@ export class LaserSight {
       // the spot never balloons into a giant blob at point-blank range.
       const nearFade = THREE.MathUtils.clamp(hit.distance / 0.55, 0.32, 1);
       const dotSize =
-        THREE.MathUtils.clamp(0.02 + hit.distance * 0.0016, 0.022, 0.085) * (0.95 + 0.05 * shimmer) * nearFade * (this.lowRes ? 2.2 : 1);
+        THREE.MathUtils.clamp(0.02 + hit.distance * 0.0016, 0.022, 0.1) * (0.95 + 0.05 * shimmer) * nearFade * (this.lowRes ? 5.5 : 1);
       this.dot.scale.set(dotSize, dotSize, 1);
       // Dimmer at grazing incidence (energy spread over more surface).
       const facing = Math.abs(n.dot(this.toCam.copy(this.cam).sub(hit.point).normalize()));
@@ -198,6 +205,14 @@ export class LaserSight {
       this.dot.visible = false;
       this.light.intensity = 0;
     }
+  }
+
+  /** Current beam segment in world space, for the dust field's laser glints. */
+  getBeam(outStart: THREE.Vector3, outEnd: THREE.Vector3): boolean {
+    if (!this.enabled || !this.beam.visible) return false;
+    outStart.copy(this.start);
+    outEnd.copy(this.end);
+    return true;
   }
 
   dispose(): void {

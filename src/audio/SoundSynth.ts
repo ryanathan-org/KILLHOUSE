@@ -2,10 +2,24 @@ export type TargetPingKind = 'gong' | 'torso' | 'popper';
 export type FootstepSurface = 'concrete' | 'plywood' | 'rubber';
 export type ImpactSurface = 'concrete' | 'plywood' | 'rubber' | 'metal';
 
+type WeaponSample = 'shot1' | 'shot2' | 'dryFire' | 'magRelease' | 'magInsert' | 'slideRack' | 'slideForward';
+
+const WEAPON_SAMPLE_FILES: Array<[WeaponSample, string]> = [
+  ['shot1', 'audio/g18_shot_1.wav'],
+  ['shot2', 'audio/g18_shot_2.wav'],
+  ['dryFire', 'audio/g18_dry_fire.wav'],
+  ['magRelease', 'audio/g18_mag_release.wav'],
+  ['magInsert', 'audio/g18_mag_insert.wav'],
+  ['slideRack', 'audio/g18_slide_rack.wav'],
+  ['slideForward', 'audio/g18_slide_forward.wav'],
+];
+
 /**
- * Entirely procedural Web Audio synthesizer: 9mm report with an indoor
- * concrete reverb tail, inharmonic steel target rings, pistol mechanics,
- * footsteps, shell tinkle and a low room-tone bed. No audio files required.
+ * Web Audio soundscape: recorded Glock 18 (G18) shot / handling samples
+ * (cropped from the supplied high-quality pistol pack) layered over procedural
+ * synthesis for steel target rings, impacts, footsteps, shells, the ambient
+ * ventilation bed and a synthetic indoor concrete reverb. Any sample that has
+ * not finished loading (or fails to fetch) falls back to the synth voice.
  */
 export class SoundSynth {
   private ctx: AudioContext | null = null;
@@ -16,6 +30,8 @@ export class SoundSynth {
   private noiseBrown: AudioBuffer | null = null;
   private ambientStarted = false;
   private unlockPromise: Promise<void> | null = null;
+  private samples: Partial<Record<WeaponSample, AudioBuffer>> = {};
+  private shotFlip = 0;
 
   volume = 0.82;
   muted = false;
@@ -80,6 +96,43 @@ export class SoundSynth {
     this.noiseWhite = this.createNoiseBuffer(ctx, 2.5, false);
     this.noiseBrown = this.createNoiseBuffer(ctx, 4.0, true);
     this.startAmbientBed();
+    // Kick off sample loading in parallel; the synth voices cover until ready.
+    void this.loadWeaponSamples(ctx);
+  }
+
+  /** Decode the cropped G18 WAV pack once the audio context exists. */
+  private async loadWeaponSamples(ctx: AudioContext): Promise<void> {
+    await Promise.all(
+      WEAPON_SAMPLE_FILES.map(async ([key, relPath]) => {
+        try {
+          const url = new URL(relPath, document.baseURI).toString();
+          const response = await fetch(url);
+          if (!response.ok) return;
+          const bytes = await response.arrayBuffer();
+          const buffer = await ctx.decodeAudioData(bytes);
+          this.samples[key] = buffer;
+        } catch {
+          // Keep the procedural fallback for this voice.
+        }
+      }),
+    );
+  }
+
+  /** Play a decoded one-shot; returns false when the sample is unavailable. */
+  private playSample(key: WeaponSample, volume: number, rate = 1, wet = 0.12): boolean {
+    if (!this.ctx || !this.dry) return false;
+    const buffer = this.samples[key];
+    if (!buffer) return false;
+    const when = this.ctx.currentTime + 0.001;
+    const source = this.ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = rate;
+    const gain = this.ctx.createGain();
+    gain.gain.value = volume;
+    source.connect(gain);
+    this.route(gain, wet, when);
+    source.start(when);
+    return true;
   }
 
   private createNoiseBuffer(ctx: AudioContext, seconds: number, brown: boolean): AudioBuffer {
@@ -274,10 +327,22 @@ export class SoundSynth {
   // Gunfire and mechanical foley
   // -------------------------------------------------------------------------
 
-  /** 9mm pistol shot: transient crack, chest thump, slide clack + room tail. */
-  /** `loud` 1 = open muzzle, under 0.5 = suppressed. `pitch` under 1 = bigger gun. */
+  /**
+   * Gunshot. Open-muzzle 9mm guns use the recorded G18 takes; suppressed and
+   * bigger guns are synthesized so each keeps its own voice.
+   * `loud` under 0.5 = suppressed. `pitch` under 1 = bigger gun.
+   */
   shot(loud = 1, pitch = 1): void {
     if (!this.ctx) return;
+    // Two cropped takes of the supplied G18 pack, alternating with a touch of
+    // random pitch so rapid semi-auto fire never sounds machine-gunned.
+    const recorded = loud >= 0.5 && pitch >= 1;
+    const rate = (0.975 + Math.random() * 0.05) * pitch;
+    const gain = (0.84 + Math.random() * 0.08) * Math.min(1.25, loud);
+    const first = this.shotFlip++ % 2 === 0;
+    if (recorded && ((first ? this.playSample('shot1', gain, rate, 0.1) : this.playSample('shot2', gain, rate, 0.1)) || this.playSample('shot1', gain, rate, 0.1))) {
+      return;
+    }
     const t = this.now + 0.001;
     const l = Math.min(1.25, loud);
     const quiet = loud < 0.5;
@@ -297,6 +362,7 @@ export class SoundSynth {
   }
 
   dryFire(): void {
+    if (this.playSample('dryFire', 0.78, 0.97 + Math.random() * 0.06, 0.1)) return;
     const t = this.now + 0.001;
     this.tone('square', 1100, 620, 0.018, 0.22, t, 0.12, 0.001, 0.4);
     this.noiseBurst(t, 0.025, { type: 'highpass', freq: 2600, q: 0.8, peak: 0.25, wet: 0.15, attack: 0.001 });
@@ -309,6 +375,7 @@ export class SoundSynth {
   }
 
   magRelease(): void {
+    if (this.playSample('magRelease', 0.82, 0.98 + Math.random() * 0.04, 0.12)) return;
     const t = this.now + 0.001;
     this.tone('square', 1680, 780, 0.035, 0.2, t, 0.15, 0.001, 0.45);
     this.noiseBurst(t, 0.04, { type: 'bandpass', freq: 2400, q: 1.8, peak: 0.3, wet: 0.18, attack: 0.001 });
@@ -316,6 +383,7 @@ export class SoundSynth {
   }
 
   magInsert(): void {
+    if (this.playSample('magInsert', 0.88, 0.98 + Math.random() * 0.04, 0.12)) return;
     const t = this.now + 0.001;
     this.tone('sine', 160, 72, 0.08, 0.55, t, 0.15, 0.002, 0.6);
     this.noiseBurst(t, 0.055, { type: 'bandpass', freq: 1750, q: 1.4, peak: 0.48, wet: 0.2, attack: 0.001 });
@@ -324,6 +392,7 @@ export class SoundSynth {
   }
 
   slideRack(): void {
+    if (this.playSample('slideRack', 0.88, 0.98 + Math.random() * 0.04, 0.12)) return;
     const t = this.now + 0.001;
     this.noiseBurst(t, 0.13, { type: 'bandpass', freq: 2100, freqEnd: 3400, q: 1.1, peak: 0.3, wet: 0.18, attack: 0.02 });
     this.tone('sawtooth', 480, 690, 0.12, 0.07, t, 0.1, 0.02, 0.7);
@@ -332,6 +401,7 @@ export class SoundSynth {
   }
 
   slideForward(): void {
+    if (this.playSample('slideForward', 0.9, 0.98 + Math.random() * 0.04, 0.14)) return;
     const t = this.now + 0.001;
     this.noiseBurst(t, 0.035, { type: 'bandpass', freq: 3300, q: 1.4, peak: 0.32, wet: 0.2, attack: 0.001 });
     this.tone('square', 1500, 580, 0.045, 0.24, t, 0.22, 0.001, 0.4);

@@ -231,6 +231,7 @@ async function main(): Promise<void> {
       game.camera.aspect = w / h;
       game.camera.updateProjectionMatrix();
       game.post.setSize(w, h, pr);
+      game.weapon.setRenderHeight(renderer.domElement.height);
     }
   }
 

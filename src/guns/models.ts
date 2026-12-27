@@ -143,6 +143,12 @@ function rifleReceiver(p: PartBuilder, w: number, z1: number, well: readonly [nu
   p.rod('receiver', 0.055, -0.32, -0.08, bore + 0.02, r - 0.03, 12);
   p.rod('black', 0.045, -0.4, -0.32, bore + 0.02, r - 0.03, 12);
   p.box('black', [0.05, 0.1, 0.12], [r - 0.012, 0.94, 0.28], undefined, 0.015);
+  // Magwell flutes and a parting line keep the big flats from reading as blank.
+  for (const s of [-1, 1]) {
+    for (let i = 0; i < 3; i++) p.box('black', [0.012, 0.2, 0.03], [s * (w / 2), 0.78, (well[0] + well[1]) / 2 - 0.13 + i * 0.13], [0.12, 0, 0], 0);
+    p.box('black', [0.01, 0.014, z1 + 0.9], [s * (w / 2 - 0.01), 1.2, (z1 - 0.95) / 2], undefined, 0);
+    p.box('steel', [0.012, 0.09, 0.24], [s * (w / 2), 1.1, 0.02], undefined, 0);
+  }
   // Left side: bolt catch and selector.
   p.box('black', [0.04, 0.2, 0.1], [w / 2 + 0.008, 1.06, 0.3], undefined, 0.012);
   for (const s of [-1, 1]) p.box('black', [0.035, 0.05, 0.2], [s * (w / 2 + 0.012), 1.02, -0.58], [0.5 * s, 0, 0], 0.01);

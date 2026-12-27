@@ -291,7 +291,7 @@ export class WeaponSystem {
     const lens = gun.flashlightLens.position;
     // Lights ride the weapon root so they stay on while a scope hides the gun.
     // The beam starts level with the muzzle so it never burns out the barrel.
-    this.spotLight.position.copy(rawToRoot(lens.x, lens.y, Math.max(lens.z, gun.support ? gun.muzzle.position.z : lens.z)));
+    this.spotLight.position.copy(rawToRoot(lens.x, lens.y, Math.max(lens.z, gun.support || loadout.muzzle ? gun.muzzle.position.z : lens.z)));
     this.spotLight.target.position.copy(rawToRoot(lens.x, lens.y, lens.z + 80));
     this.lensGlow.position.set(lens.x, lens.y, lens.z + 0.06);
     this.weaponRoot.add(this.spotLight, this.spotLight.target);

@@ -424,11 +424,15 @@ export const BodycamShader = {
       // --- Highlight halation (cheap ring bloom on blown pixels) ------------
       if (uBloom > 0.002) {
         vec3 halo = vec3(0.0);
+        // A fixed ring stamps six ghost copies of bright text, so turn it and
+        // spread its radius per pixel; what is left reads as sensor noise.
+        float turn = hash12(gl_FragCoord.xy + 7.3);
         for (int i = 0; i < 6; i++) {
-          float a = (float(i) + 0.5) * 1.04719755;
-          vec2 off = vec2(cos(a) / uAspect, sin(a)) * 0.0115;
+          float a = (float(i) + turn) * 1.04719755;
+          float r = 0.0125 * sqrt(fract(turn * 7.0 + float(i) * 0.618));
+          vec2 off = vec2(cos(a) / uAspect, sin(a)) * r;
           vec3 s = sampleLens(vUv + off) * exposure;
-          vec3 hi = max(s - vec3(1.0), vec3(0.0));
+          vec3 hi = clamp(s - vec3(1.0), 0.0, 3.0);
           halo += hi;
         }
         halo *= 0.1667 * uBloom * 2.9;

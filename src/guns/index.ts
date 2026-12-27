@@ -221,15 +221,15 @@ export function fitPistol(pistol: PistolAsset, loadout: Loadout, env: THREE.Text
     add(o.group, true);
   }
   if (loadout.muzzle) {
-    const d = buildMuzzle(loadout.muzzle, mats, 0.05);
+    const d = buildMuzzle(loadout.muzzle, mats, 0.05, 1.3);
     d.group.position.set(0, muzzlePos.y, muzzlePos.z - 0.1);
     muzzlePos.z += d.length;
     add(d.group);
   }
   if (loadout.magazine) {
     const p = new PartBuilder();
-    p.box('black', [0.24, 0.5, 0.5], [0, -0.1, 0], undefined, 0.035);
-    p.box('black', [0.27, 0.07, 0.55], [0, -0.36, 0], undefined, 0.03);
+    p.box('black', [0.23, 0.5, 0.44], [0, -0.08, -0.02], undefined, 0.035);
+    p.box('black', [0.26, 0.07, 0.49], [0, -0.34, -0.02], undefined, 0.03);
     const g = p.build(mats, 'pistol_extmag');
     pistol.magazine.geometry.computeBoundingBox();
     const box = pistol.magazine.geometry.boundingBox!.clone().applyMatrix4(pistol.magazine.matrix);

@@ -543,7 +543,8 @@ export class Ballistics {
     this.shellMaterial = new THREE.MeshStandardMaterial({
       map: brass.map,
       roughnessMap: brass.roughnessMap,
-      color: 0xffffff,
+      // Below white, or the muzzle flash turns every case into a glowing ember.
+      color: 0x8c8c8c,
       roughness: 1.0,
       metalness: 1.0,
       envMap: options.environment ?? null,

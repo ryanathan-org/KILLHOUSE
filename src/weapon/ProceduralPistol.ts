@@ -122,13 +122,13 @@ export async function loadPistol(renderer: THREE.WebGLRenderer, onProgress?: (fr
       }
       mat.envMap = environment;
       if (kind === 'frame') {
-        mat.envMapIntensity = 0.62;
+        mat.envMapIntensity = 0.4;
         mat.roughness = 1.0;
         mat.metalness = 0.92;
         if (mat.normalMap) mat.normalScale.set(1.25, 1.25);
       } else if (kind === 'slide') {
-        mat.envMapIntensity = 1.05;
-        mat.roughness = 0.94;
+        mat.envMapIntensity = 0.8;
+        mat.roughness = 1.8; // Scales the map: lamps in a row otherwise flare on the flat top.
         mat.metalness = 1.0;
         if (mat.normalMap) mat.normalScale.set(1.15, 1.15);
       } else if (kind === 'lens') {
@@ -294,8 +294,8 @@ const ARM_ELBOW_POLE_L = new THREE.Vector3(-0.32, -0.5, 0.05);
 // Support hand wraps: where the fingers point and where the palm faces (gun
 // frame, -Z forward), then curl per joint in radians.
 const SUPPORT_GRIP = {
-  under: { fwd: new THREE.Vector3(0.62, 0.12, -0.78), palm: new THREE.Vector3(0.35, 0.93, 0), curl: [0.55, 0.75, 0.45], thumb: 0.15 },
-  vertical: { fwd: new THREE.Vector3(0.1, 0.05, -1), palm: new THREE.Vector3(1, 0, -0.1), curl: [1.0, 1.25, 0.8], thumb: 0.35 },
+  under: { fwd: new THREE.Vector3(0.62, 0.12, -0.78), palm: new THREE.Vector3(0.35, 0.93, 0), curl: [0.55, 0.75, 0.45], thumb: new THREE.Vector3(0.1, 0.25, -1) },
+  vertical: { fwd: new THREE.Vector3(0.1, 0.05, -1), palm: new THREE.Vector3(1, 0, -0.1), curl: [1.0, 1.25, 0.8], thumb: new THREE.Vector3(0.75, 0.1, -0.6) },
 } as const;
 
 // Strong-hand grip wrist target in gun space: the hand follows the gun through
@@ -530,9 +530,15 @@ export class FpsArms {
         if (bone) this.rotateInRigSpace(bone, curlAxis, pose.curl[level - 1]);
       }
     }
-    for (let level = 1; level <= 3; level++) {
-      const bone = this.fingerBone('L', 1, level + 1);
-      if (bone) this.rotateInRigSpace(bone, curlAxis, pose.thumb);
+    // Lay the thumb along the gun instead of leaving it in the open bind pose.
+    const thumb = [1, 2, 3].map((level) => this.fingerBone('L', 1, level));
+    for (let i = 0; i < 2; i++) {
+      const [bone, next] = [thumb[i], thumb[i + 1]];
+      if (!bone || !next) continue;
+      const dir = this.boneRigPoint(next, new THREE.Vector3()).sub(this.boneRigPoint(bone, new THREE.Vector3())).normalize();
+      const turn = new THREE.Quaternion().setFromUnitVectors(dir, dir.clone().lerp(pose.thumb, i ? 0.9 : 0.6).normalize());
+      const angle = 2 * Math.acos(Math.min(1, turn.w));
+      if (angle > 1e-3) this.rotateInRigSpace(bone, new THREE.Vector3(turn.x, turn.y, turn.z).normalize(), angle);
     }
   }
 

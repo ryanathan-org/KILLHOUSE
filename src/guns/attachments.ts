@@ -129,12 +129,12 @@ export function buildOptic(id: string, mats: GunMaterials, low = false): Optic {
 }
 
 /** Muzzle device; `length` is how far it moves the flash forward. */
-export function buildMuzzle(id: string | undefined, mats: GunMaterials, bore: number): { group: THREE.Group; length: number } {
+export function buildMuzzle(id: string | undefined, mats: GunMaterials, bore: number, canLength = 1.65): { group: THREE.Group; length: number } {
   const p = new PartBuilder();
   const r = bore;
   let length = 0.4;
   if (id === 'suppressor') {
-    length = 1.65;
+    length = canLength;
     p.lathe('black', [[r * 0.6, 0], [r + 0.06, 0], [r + 0.12, 0.05], [r + 0.12, length - 0.05], [r + 0.08, length], [r * 0.55, length], [r * 0.55, length - 0.1]], 0, 0, 26);
     for (const z of [0.16, 0.26, 0.36]) p.rod('steel', r + 0.128, z, z + 0.04, 0, 0, 26);
   } else if (id === 'comp') {

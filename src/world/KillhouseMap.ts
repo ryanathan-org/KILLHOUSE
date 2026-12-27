@@ -2763,7 +2763,9 @@ export class KillhouseMap {
     const potato = mode === 'potato';
     const budget = potato ? 2 : mode === 'balanced' ? 4 : LAMP_LIGHT_POOL;
     this.lampGain = potato ? 0.68 : 1;
-    this.hemiLight.intensity = potato ? 0.55 : 0.07;
+    this.hemiLight.color.setHex(potato ? 0x8b99a6 : 0x2b3944);
+    this.hemiLight.groundColor.setHex(potato ? 0x5a544c : 0x060708);
+    this.hemiLight.intensity = potato ? 3.2 : 0.07;
     this.fogRef.density = potato ? 0.045 : 0.037;
     if (budget !== this.lampBudget) {
       this.lampBudget = budget;

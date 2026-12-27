@@ -16,7 +16,7 @@ export interface DebugSettings {
 }
 
 export const DEFAULT_DEBUG_SETTINGS: DebugSettings = {
-  fisheye: 0.55,
+  fisheye: 0.72,
   deadzone: 4.5,
   stiffness: 150,
   exposure: 0,
@@ -93,10 +93,10 @@ export class DebugPanel {
     panel.innerHTML = `
       <header class="debug-head">
         <div>
-          <span class="debug-kicker">AXON BODY 3 // FIELD SERVICE</span>
-          <h2>DIAGNOSTICS <span>[H]</span></h2>
+          <span class="debug-kicker">AXON BODY 3 · FIELD SERVICE</span>
+          <h2>SETTINGS <span>[\`]</span></h2>
         </div>
-        <button class="debug-close" type="button" aria-label="Close debug panel">×</button>
+        <button class="debug-close" type="button" aria-label="Close settings menu">×</button>
       </header>
       <div class="debug-stats">
         <span id="debug-fps">-- FPS</span>
@@ -114,7 +114,7 @@ export class DebugPanel {
       <div class="debug-rows"></div>
       <footer class="debug-foot">
         <button class="debug-reset" type="button">RESTORE DEFAULTS</button>
-        <span>H · CLOSE</span>
+        <span>\` / H · CLOSE</span>
       </footer>
     `;
     root.appendChild(panel);

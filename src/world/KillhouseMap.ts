@@ -2762,11 +2762,15 @@ export class KillhouseMap {
   setQuality(mode: 'high' | 'balanced' | 'potato'): void {
     const potato = mode === 'potato';
     const budget = potato ? 2 : mode === 'balanced' ? 4 : LAMP_LIGHT_POOL;
-    this.lampGain = potato ? 0.68 : 1;
+    // Uniform dark-room look in every preset: dim hemisphere fill, warm lamps
+    // at reduced gain and heavier fog. Presets only change how much is drawn
+    // (lamp light count, shadows, post chain, resolution), not the mood.
+    this.lampGain = 0.68;
+    this.fogRef.density = 0.052;
+    // Potato's simple materials get no reflected light, so the fill replaces it.
     this.hemiLight.color.setHex(potato ? 0x8b99a6 : 0x2b3944);
     this.hemiLight.groundColor.setHex(potato ? 0x5a544c : 0x060708);
-    this.hemiLight.intensity = potato ? 3.2 : 0.07;
-    this.fogRef.density = potato ? 0.045 : 0.037;
+    this.hemiLight.intensity = potato ? 2 : 0.032;
     if (budget !== this.lampBudget) {
       this.lampBudget = budget;
       for (let s = 0; s < this.lampPool.length; s++) {

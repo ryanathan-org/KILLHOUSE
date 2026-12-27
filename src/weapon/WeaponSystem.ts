@@ -505,9 +505,10 @@ export class WeaponSystem {
     this.isReloading = true;
     this.reloadTime = 0;
     this.reloadProgress = 0;
-    // A fresh pistol carries a full magazine; reserve rounds spent are the
-    // rounds needed to top the dropped pistol up to capacity.
-    this.reloadRounds = Math.min(this.magazineSize - this.ammo, this.reserve);
+    // Reloading swaps in a whole fresh magazine: any rounds left in the old
+    // magazine are discarded, and the spare reserve pays for the full mag
+    // (or whatever is left in reserve). Loose shells just top the tube up.
+    this.reloadRounds = Math.min(this.magazineSize - (this.def.reloadStyle === 'shell' ? this.ammo : 0), this.reserve);
     this.reloadTotal = this.reloadRounds;
     this.reloadHidden = false;
     this.reloadSpawned = false;
@@ -545,7 +546,7 @@ export class WeaponSystem {
     }
     if (!this.reloadSpawned && u >= MAG.seated) {
       this.reloadSpawned = true;
-      this.ammo += this.reloadRounds;
+      this.ammo = this.reloadRounds;
       this.reserve -= this.reloadRounds;
       this.audio.magInsert();
     }
@@ -607,18 +608,19 @@ export class WeaponSystem {
   private processReloadEvents(): void {
     const t = this.reloadTime;
     if (!this.reloadHidden && t >= RELOAD.hideAt) {
-      // The old pistol has dropped below the frame with the arm; release it.
+      // The old pistol has dropped below the frame with the arm; release it
+      // together with every round still left in its magazine.
       this.reloadHidden = true;
+      this.ammo = 0;
       this.gun.root.visible = false;
       this.audio.magRelease();
     }
     if (!this.reloadSpawned && t >= RELOAD.spawnAt) {
-      // Hidden below the lens: spawn a fresh loaded pistol into the hand with
-      // its slide held to the rear, ready to snap into battery on the way up.
+      // Hidden below the lens: spawn a fresh pistol into the hand with a full
+      // magazine paid for out of the reserve, slide held to the rear and ready
+      // to snap into battery on the way up.
       this.reloadSpawned = true;
-      // The fresh pistol comes up with a full magazine; the reserve covers the
-      // rounds that top the carried pistol back up to capacity.
-      this.ammo = Math.min(this.magazineSize, this.ammo + this.reloadRounds);
+      this.ammo = this.reloadRounds;
       this.reserve = Math.max(0, this.reserve - this.reloadRounds);
       this.slideLocked = false;
       this.slideCycleTimer = -1;

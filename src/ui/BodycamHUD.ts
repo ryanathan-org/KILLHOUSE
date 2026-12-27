@@ -73,8 +73,11 @@ const TEMPLATE = /* html */ `
         </div>
         <div class="hud-gun" id="hud-gun"></div>
         <div class="hud-ammo" id="hud-ammo">
-          <span class="hud-ammo-current" id="hud-ammo-current">17</span>
-          <span class="hud-ammo-reserve">/ <span id="hud-ammo-reserve">68</span></span>
+          <div class="hud-ammo-meta">
+            <span>Magazine</span>
+            <span class="hud-ammo-reserve">Spare <span id="hud-ammo-reserve">68</span></span>
+          </div>
+          <span class="hud-ammo-current" id="hud-ammo-current">100%</span>
         </div>
       </div>
     </footer>
@@ -114,7 +117,7 @@ const TEMPLATE = /* html */ `
         <div><kbd>Q</kbd><kbd>E</kbd><span>Lean</span></div>
         <div><kbd>Shift</kbd><span>Sprint</span></div>
         <div><kbd>X</kbd><span>Reset targets at console</span></div>
-        <div><kbd>H</kbd><span>Diagnostics panel</span></div>
+        <div><kbd>\`</kbd><span>Settings menu (also H)</span></div>
         <div><kbd>P</kbd><span>Potato mode (low graphics)</span></div>
       </div>
       <div class="overlay-note" id="overlay-note">Headphones recommended. Click the viewport to capture the mouse. Esc pauses.</div>
@@ -297,7 +300,7 @@ export class BodycamHUD {
     this.overlayError.textContent = '';
     this.beginButton.disabled = false;
     this.beginButton.textContent = beginLabel;
-    this.setText(this.note, 'Press H for the diagnostics panel while paused.');
+    this.setText(this.note, 'Press ` (or H) for the settings panel while paused.');
   }
 
   showError(message: string): void {
@@ -384,11 +387,15 @@ export class BodycamHUD {
     }
 
     this.setText(this.fpsEl, `${Math.round(frame.fps)} FPS`);
-    this.setText(this.ammoCurrent, String(frame.ammo));
+    // Magazine counter is shown as capacity rounded to the nearest quarter:
+    // 100 / 75 / 50 / 25 / 0 %. Spare rounds stay as a small secondary readout.
+    const magSize = Math.max(1, frame.magazineSize);
+    const bucket = Math.max(0, Math.min(100, Math.round((frame.ammo / magSize) * 4) * 25));
+    this.setText(this.ammoCurrent, `${bucket}%`);
     this.setText(this.ammoReserve, String(frame.reserve));
-    const dry = frame.ammo === 0;
-    this.ammoEl.classList.toggle('is-low', frame.ammo > 0 && frame.ammo <= 4);
-    this.ammoEl.classList.toggle('is-empty', dry && !frame.isReloading);
+    const dry = bucket === 0 && !frame.isReloading;
+    this.ammoEl.classList.toggle('is-low', bucket > 0 && bucket <= 25 && !frame.isReloading);
+    this.ammoEl.classList.toggle('is-empty', dry);
     this.ammoEl.classList.toggle('is-loading', frame.isReloading);
 
     this.setText(this.gunEl, frame.gunName);

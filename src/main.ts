@@ -83,6 +83,8 @@ interface GameContext {
   /** Graphics preset: high (full), balanced (lighter), potato (direct render). */
   setQuality(mode: QualityPreset, manual?: boolean): void;
   getQuality(): QualityPreset;
+  /** Current dynamic-resolution multiplier applied on top of the preset. */
+  getRenderScale(): number;
 }
 
 const ZERO_MOTION: MotionBlurSignal = { x: 0, y: 0, amount: 0 };
@@ -122,19 +124,21 @@ async function main(): Promise<void> {
   hud.showLoading(0.01, 'Starting renderer');
 
   // Graphics preset state: restored from the last visit, overridable with
-  // P / the HUD chip / the diagnostics panel, and auto-stepped down when the
-  // default preset cannot hold a playable frame rate.
+  // P / the HUD chip / the ` settings menu, and auto-stepped down when the
+  // default preset cannot hold a playable frame rate. On top of the presets,
+  // built-in anti-lag continuously trims the render resolution to hold 60 fps.
   const savedQuality = loadQuality();
   let quality: QualityPreset = savedQuality ?? 'high';
   let previousQuality: QualityChoice = quality === 'balanced' ? 'balanced' : 'high';
   let qualityLocked = false;
+  let renderScale = 1;
+  const antiLag = { warm: 0, time: 0, frames: 0, goodWindows: 0 };
   const autoQuality = { warm: 0, time: 0, frames: 0 };
-  // Dynamic resolution: a share of the preset's pixel ratio, trimmed while
-  // frames run long and restored once they are comfortably short again.
-  const scaler = { value: 1, ceiling: 1, time: 0, frames: 0, good: 0 };
-  const FRAME_BUDGET = 1000 / 52;
   function pixelRatio(): number {
-    return qualityPixelRatio(quality) * scaler.value;
+    return qualityPixelRatio(quality) * renderScale;
+  }
+  function minRenderScale(): number {
+    return quality === 'potato' ? 0.55 : 0.6;
   }
 
   const settings: DebugSettings = { ...DEFAULT_DEBUG_SETTINGS };
@@ -230,27 +234,13 @@ async function main(): Promise<void> {
     }
   }
 
-  /** Once a second, move the resolution one step toward the frame budget. */
-  function updateScaler(rawDt: number): void {
-    scaler.time += rawDt;
-    scaler.frames += 1;
-    if (scaler.time < 1) return;
-    const ms = (scaler.time * 1000) / scaler.frames;
-    scaler.time = scaler.frames = 0;
-    const floor = quality === 'potato' ? 0.8 : 0.65;
-    if (ms > FRAME_BUDGET && scaler.value > floor) {
-      // Remember what was too much, so the picture does not pump up and down.
-      scaler.ceiling = scaler.value - 0.05;
-      scaler.value = Math.max(floor, scaler.value - (ms > FRAME_BUDGET * 1.4 ? 0.2 : 0.1));
-      scaler.good = 0;
-      resizeRenderTargets();
-    } else if (ms < FRAME_BUDGET * 0.9 && scaler.value + 0.1 <= scaler.ceiling) {
-      scaler.good += 1;
-      if (scaler.good < 6) return;
-      scaler.good = 0;
-      scaler.value += 0.1;
-      resizeRenderTargets();
-    }
+  /** Anti-lag: rescale the internal render resolution without touching the preset. */
+  function applyRenderScale(): void {
+    resizeRenderTargets();
+    antiLag.warm = 0;
+    antiLag.time = 0;
+    antiLag.frames = 0;
+    antiLag.goodWindows = 0;
   }
 
   function qualityToast(mode: QualityPreset): string {
@@ -262,11 +252,14 @@ async function main(): Promise<void> {
   function applyQuality(mode: QualityPreset, announce: boolean, persist = true): void {
     quality = mode;
     if (mode !== 'potato') previousQuality = mode;
-    scaler.value = scaler.ceiling = 1;
-    scaler.time = scaler.frames = scaler.good = 0;
+    renderScale = 1;
     autoQuality.warm = 0;
     autoQuality.time = 0;
     autoQuality.frames = 0;
+    antiLag.warm = 0;
+    antiLag.time = 0;
+    antiLag.frames = 0;
+    antiLag.goodWindows = 0;
     if (!game) return;
     const g = game;
     renderer.shadowMap.enabled = mode !== 'potato';
@@ -398,6 +391,10 @@ async function main(): Promise<void> {
     autoQuality.warm = 0;
     autoQuality.time = 0;
     autoQuality.frames = 0;
+    antiLag.warm = 0;
+    antiLag.time = 0;
+    antiLag.frames = 0;
+    antiLag.goodWindows = 0;
   });
 
   document.addEventListener('visibilitychange', () => {
@@ -501,7 +498,7 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------------
     // Debug / test hooks
     // -----------------------------------------------------------------------
-    const testApi: Pick<GameContext, 'teleport' | 'aimAt' | 'resetTargets' | 'setQuality' | 'getQuality' | 'equip'> = {
+    const testApi: Pick<GameContext, 'teleport' | 'aimAt' | 'resetTargets' | 'setQuality' | 'getQuality' | 'getRenderScale' | 'equip'> = {
       equip(id, loadout) {
         weapon.equip(id, loadout ?? loadouts.fitted[id]);
       },
@@ -527,6 +524,9 @@ async function main(): Promise<void> {
       },
       getQuality() {
         return quality;
+      },
+      getRenderScale() {
+        return renderScale;
       },
     };
 
@@ -701,25 +701,63 @@ async function main(): Promise<void> {
       input.endFrame();
       return;
     }
-    if (input.wasPressed('KeyH')) toggleDebugPanel();
+    if (input.wasPressed('KeyH') || input.wasPressed('Backquote')) toggleDebugPanel();
     if (input.wasPressed('KeyP')) {
       userSetQuality(quality === 'potato' ? previousQuality : 'potato');
     }
 
-    // Auto-quality: when the default preset cannot hold ~24 fps for a 2.5 s
-    // window (after a 3 s settle), step down one preset and say so. Any
-    // manual choice (P / HUD chip / diagnostics) locks this off.
-    if (playing && document.visibilityState !== 'hidden') {
+    const live = playing && document.visibilityState !== 'hidden';
+
+    // --- Built-in anti-lag 1: dynamic resolution scaling -------------------
+    // Every 0.5 s check the measured frame rate. Below ~53 fps the internal
+    // render resolution steps down (faster if the frame rate collapses), down
+    // to 60% of the preset (55% in potato mode); sustained 59+ fps slowly
+    // climbs back up to the preset's native resolution.
+    if (live) {
+      antiLag.warm += rawDt;
+      if (antiLag.warm > 0.8) {
+        antiLag.time += rawDt;
+        antiLag.frames += 1;
+        if (antiLag.time >= 0.5) {
+          const measured = antiLag.frames / Math.max(antiLag.time, 1e-4);
+          antiLag.time = 0;
+          antiLag.frames = 0;
+          const floor = minRenderScale();
+          if (measured < 53 && renderScale > floor) {
+            renderScale = Math.max(floor, renderScale * (measured < 36 ? 0.82 : 0.9));
+            applyRenderScale();
+          } else if (measured > 59.2 && renderScale < 1) {
+            antiLag.goodWindows += 1;
+            if (antiLag.goodWindows >= 8) {
+              renderScale = Math.min(1, renderScale * 1.06);
+              applyRenderScale();
+            }
+          } else if (measured <= 59.2) {
+            antiLag.goodWindows = 0;
+          }
+        }
+      }
+    } else {
+      antiLag.warm = 0;
+      antiLag.time = 0;
+      antiLag.frames = 0;
+      antiLag.goodWindows = 0;
+    }
+
+    // --- Built-in anti-lag 2: automatic preset step-down -------------------
+    // If the frame rate still cannot hold ~26 fps for a 2 s window (after a
+    // 1.5 s settle), step down one preset and say so. Any manual choice
+    // (P / HUD chip / settings menu) locks this off for the session.
+    if (live) {
       autoQuality.warm += rawDt;
-      if (autoQuality.warm > 2) updateScaler(rawDt);
-      if (autoQuality.warm > 3 && !qualityLocked && quality !== 'potato') {
+      if (autoQuality.warm > 1.5 && !qualityLocked && quality !== 'potato') {
         autoQuality.time += rawDt;
         autoQuality.frames += 1;
-        if (autoQuality.time >= 2.5) {
+        if (autoQuality.time >= 2.0) {
           const avg = autoQuality.frames / autoQuality.time;
           autoQuality.time = 0;
           autoQuality.frames = 0;
-          if (avg < 24) {
+          if (avg < 26) {
             const next: QualityPreset = quality === 'high' ? 'balanced' : 'potato';
             applyQuality(next, false);
             g.hud.flashToast(`Low FPS (${Math.round(avg)}) — switched to ${QUALITY_LABEL[next]} mode. P toggles potato.`, 'info');

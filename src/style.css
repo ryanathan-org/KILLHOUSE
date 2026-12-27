@@ -424,23 +424,32 @@ kbd {
 
 .hud-ammo {
   display: flex;
-  align-items: baseline;
-  gap: 5px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
+.hud-ammo-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: clamp(9px, 0.74vw, 10.5px);
+  letter-spacing: 0.03em;
+  color: rgba(238, 241, 242, 0.5);
+}
+
 .hud-ammo-current {
-  font-size: clamp(24px, 2.5vw, 32px);
+  font-size: clamp(24px, 2.35vw, 31px);
   font-weight: 600;
-  line-height: 0.95;
+  line-height: 1;
   letter-spacing: -0.01em;
   color: #f1f3f4;
 }
 
 .hud-ammo-reserve {
-  font-size: clamp(12px, 1.02vw, 14px);
-  color: rgba(238, 241, 242, 0.6);
+  color: rgba(238, 241, 242, 0.64);
 }
 
 .hud-ammo.is-low .hud-ammo-current { color: #e7bf7d; }

@@ -16,7 +16,7 @@ export interface PostFxParams {
 }
 
 export const DEFAULT_POST_FX: PostFxParams = {
-  fisheye: 0.55,
+  fisheye: 0.72,
   chromatic: 0.5,
   vignette: 0.62,
   grain: 0.55,
@@ -128,9 +128,10 @@ const ADAPT_FRAGMENT = /* glsl */ `
  */
 export class AutoExposePass extends Pass {
   // Metered key: low enough that the killhouse reads as a dim, contrasty
-  // night range instead of a brightly lit warehouse. Exposure shifts per room
+  // night range instead of a brightly lit warehouse. Matches the dark,
+  // dim look of the direct-render (potato) path. Exposure shifts per room
   // (weapon light on pushes EV up, dark bays pull it down) like a real bodycam.
-  key = 0.04;
+  key = 0.0135;
   minEv = -3.0;
   maxEv = 3.5;
   /** EV per second when opening up after a dark frame. */
@@ -364,8 +365,8 @@ export const BodycamShader = {
     vec2 lensP(vec2 uv) {
       vec2 p = uv * 2.0 - 1.0;
       float r2 = dot(p, p);
-      float k1 = 0.21 * uFisheye;
-      float k2 = 0.065 * uFisheye;
+      float k1 = 0.245 * uFisheye;
+      float k2 = 0.075 * uFisheye;
       float f = 1.0 + k1 * r2 + k2 * r2 * r2;
       float zoom = 1.0 / (1.0 + 2.0 * k1 + 4.0 * k2);
       return p * f * zoom;
@@ -421,21 +422,23 @@ export const BodycamShader = {
       float exposure = exp2(clamp(ev, -6.0, 7.5));
       vec3 linearCol = color * exposure;
 
-      // --- Highlight halation (cheap ring bloom on blown pixels) ------------
+      // --- Highlight halation (cheap disc bloom on blown pixels) -------------
+      // Jittered sunflower taps over a disc instead of a regular ring: a
+      // coarse ring stamped shifted ghost copies of blown-out signage text
+      // under the weapon light. Per-tap clamping keeps extreme highlights as
+      // a soft glow rather than a hard second image.
       if (uBloom > 0.002) {
         vec3 halo = vec3(0.0);
-        // A fixed ring stamps six ghost copies of bright text, so turn it and
-        // spread its radius per pixel; what is left reads as sensor noise.
-        float turn = hash12(gl_FragCoord.xy + 7.3);
-        for (int i = 0; i < 6; i++) {
-          float a = (float(i) + turn) * 1.04719755;
-          float r = 0.0125 * sqrt(fract(turn * 7.0 + float(i) * 0.618));
-          vec2 off = vec2(cos(a) / uAspect, sin(a)) * r;
+        for (int i = 0; i < 12; i++) {
+          float fi = float(i);
+          float a = fi * 2.39996323 + 0.7;
+          float rad = i < 5 ? 0.0048 : (i < 9 ? 0.0105 : 0.0175);
+          vec2 off = vec2(cos(a) / uAspect, sin(a)) * rad;
           vec3 s = sampleLens(vUv + off) * exposure;
-          vec3 hi = clamp(s - vec3(1.0), 0.0, 3.0);
-          halo += hi;
+          vec3 hi = max(s - vec3(1.05), vec3(0.0));
+          halo += min(hi, vec3(2.6));
         }
-        halo *= 0.1667 * uBloom * 2.9;
+        halo *= (1.0 / 12.0) * uBloom * 2.6;
         // Soft-knee: only add noticeable glow once something is clipping.
         linearCol += halo;
       }

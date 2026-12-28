@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { MISSIONS } from '../src/campaign/missions';
 import map from '../src/net/map.json';
-import { COMPUTER, EAST, EYE_HEIGHT, GUN_DAMAGE, MAX_PLAYERS, REVIVE_HP, REVIVE_RANGE, type ServerMessage, type Vec3 } from '../src/net/shared';
+import { COMPUTER, EAST, EYE_HEIGHT, GUN_DAMAGE, MAX_CREW, MAX_PLAYERS, REVIVE_HP, REVIVE_RANGE, type ServerMessage, type Vec3 } from '../src/net/shared';
 import { Room } from './room';
 
 // npm test. Plays whole matches against the rules, with a pretend clock.
@@ -201,6 +201,25 @@ assert.equal(room.size, 0, 'silent players are dropped');
 const full = new Room();
 for (let i = 0; i < MAX_PLAYERS; i++) new Client(full);
 assert.equal(full.join(() => undefined, now), null, 'room is full');
+// Career rooms hold one crew; a duel or free for all takes more.
+{
+  const r = new Room();
+  const crew = Array.from({ length: MAX_CREW }, (_, i) => new Client(r, `Crew ${i}`));
+  walk(crew[0], door);
+  crew[0].say({ t: 'rules', rules: { mode: 'career', friendly: false, mission: 0 } });
+  const got: ServerMessage[] = [];
+  const link = r.join((text) => got.push(JSON.parse(text) as ServerMessage), now)!;
+  assert.equal(r.message(link, JSON.stringify({ t: 'hello', name: 'Fifth', skin: 'mita', gun: 'g17' }), now), false, 'no fifth officer');
+  assert.deepEqual(got.map((m) => m.t), ['full'], 'and they are told why');
+  r.bye(link);
+  crew[0].say({ t: 'rules', rules: { mode: 'free', friendly: false, mission: 0 } });
+  new Client(r, 'Fifth');
+  crew[0].say({ t: 'rules', rules: { mode: 'career', friendly: false, mission: 0 } });
+  crew[0].got.length = 0;
+  crew[0].say({ t: 'deploy' });
+  assert.equal(crew[0].take('phase').length, 0, 'five cannot deploy a mission');
+}
+
 // Career: one player can deploy a career mission, a duel still needs two.
 {
   const r = new Room();

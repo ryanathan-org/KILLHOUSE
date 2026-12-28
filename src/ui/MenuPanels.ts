@@ -48,7 +48,7 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
   status.setAttribute('role', 'status');
   const skins = choice(SKINS.map((s) => [s, SKIN_NAME[s]] as const), player.skin, (s) => (player.skin = s));
   const rules: Rules = { mode: 'duel', friendly: false, mission: 0 };
-  const modes = choice([['duel', '1v1'], ['free', 'Free for all'], ['career', 'Career together']] as const, rules.mode, (m) => (rules.mode = m));
+  const modes = choice([['duel', '1v1'], ['free', 'Free for all'], ['career', 'Co-op, up to 4']] as const, rules.mode, (m) => (rules.mode = m));
   const friendly = choice([['off', 'Off'], ['on', 'On']] as const, 'off', (v) => (rules.friendly = v === 'on'));
   const go = async (room: string, open = false): Promise<void> => {
     if (!CODE_PATTERN.test(room)) {

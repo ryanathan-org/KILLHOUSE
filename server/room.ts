@@ -2,7 +2,7 @@ import { GUN_ORDER, GUNS } from '../src/guns/catalog';
 import { MISSIONS } from '../src/campaign/missions';
 import map from '../src/net/map.json';
 import {
-  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EAST, EYE_HEIGHT, FLAG, GUN_DAMAGE, MAX_HEALTH, MAX_LEAN, MAX_PLAYERS,
+  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EAST, EYE_HEIGHT, FLAG, GUN_DAMAGE, MAX_HEALTH, MAX_CREW, MAX_LEAN, MAX_PLAYERS,
   MAX_REWIND_MS, MELEE_DAMAGE, MELEE_MS, MELEE_RANGE, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, REVIVE_HP, REVIVE_RANGE, SILENCE_MS, AWAY_MS, SKINS, SPRINT_SPEED,
   TRAINING_SPAWNS,
   type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Vec3,
@@ -157,18 +157,23 @@ export class Room {
     }
     if (!m || typeof m !== 'object') return false;
     if (m.t === 'bye') return false;
-    if (m.t === 'hello') this.hello(p, m, now);
-    else if (p.ready) this.handle(p, m, now);
+    if (m.t === 'hello') return this.hello(p, m, now);
+    if (p.ready) this.handle(p, m, now);
     return true;
   }
 
-  private hello(p: Player, m: ClientMessage & { t: 'hello' }, now: number): void {
-    if (p.ready) return;
+  /** False when there is no place left for them. */
+  private hello(p: Player, m: ClientMessage & { t: 'hello' }, now: number): boolean {
+    if (p.ready) return true;
     const key = typeof m.key === 'string' && m.key.length >= 16 && m.key.length <= 64 ? m.key : '';
     const before = key && [...this.players.values()].find((o) => o.ready && o.key === key);
     if (before) {
       this.back(now, p, before);
-      return;
+      return true;
+    }
+    if (this.rules.mode === 'career' && this.ready().length >= MAX_CREW) {
+      this.tell(p, { t: 'full' });
+      return false;
     }
     p.key = key;
     p.ready = true;
@@ -186,6 +191,7 @@ export class Room {
       this.tell(o, { t: 'rules', rules: this.rules });
     }
     this.spawn(p, now);
+    return true;
   }
 
   private handle(p: Player, m: ClientMessage, now: number): void {
@@ -239,6 +245,10 @@ export class Room {
         if (this.phase === 'count') this.enter('training', now, false);
         else if (this.phase !== 'training') return;
         else if (this.rules.mode === 'career') {
+          if (this.ready().length > MAX_CREW) {
+            this.tell(p, { t: 'note', text: `Career missions are for up to ${MAX_CREW} players` });
+            return;
+          }
           this.host = p.state.id;
           this.enter('count', now);
         } else if (this.ready().length < 2) this.tell(p, { t: 'note', text: 'Deploying needs a second player' });

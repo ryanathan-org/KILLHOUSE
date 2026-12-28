@@ -4,6 +4,8 @@ import type { GunId } from '../guns/catalog';
 // no three.js: the server imports this file as it is.
 
 export const MAX_PLAYERS = 8;
+/** Officers on one career mission. */
+export const MAX_CREW = 4;
 /** From someone using the computer to everyone deploying. */
 export const COUNT_SECONDS = 5;
 /** Seconds the final scoreboard stays up before everyone is back in training. */

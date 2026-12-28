@@ -11,13 +11,15 @@ import { WeaponSystem } from './weapon/WeaponSystem';
 import { KillhouseMap } from './world/KillhouseMap';
 import { SimpleMaterials } from './world/SimpleMaterials';
 import { DeployDesk } from './world/DeployDesk';
-import { loadDummies, loadGuard } from './world/Dummies';
+import { loadProps } from './world/Props';
+import { loadDummies, loadPeople } from './world/Dummies';
 import { TargetRange } from './world/Targets';
 import { BodycamHUD, type AimStance } from './ui/BodycamHUD';
 import { isUnlocked, UNLOCK_LEVEL } from './net/career';
 import { Session } from './net/Session';
 import { CODE_PATTERN } from './net/shared';
 import { Campaign } from './campaign/Campaign';
+import { Doors } from './world/Doors';
 import { openMissions } from './campaign/missions';
 import { campaignPage, careerPage, multiplayerPage } from './ui/MenuPanels';
 import { NetHud } from './ui/NetHud';
@@ -103,6 +105,7 @@ interface GameContext {
   gunsmith: Gunsmith;
   session: Session;
   campaign: Campaign;
+  doors: Doors;
   /** Put a gun in hand; without a loadout its saved one is used. */
   equip(id: GunId, loadout?: Loadout): void;
   popperTotal: number;
@@ -470,7 +473,7 @@ async function main(): Promise<void> {
   function chooseGun(id: GunId): boolean {
     if (!game) return false;
     const { session, weapon, campaign } = game;
-    if (campaign.active && !session.mission && id !== missionGun && id !== 'g17') {
+    if (campaign.active && id !== missionGun && id !== 'g17') {
       hud.flashToast(`This mission: ${[...new Set([GUNS[missionGun].name, GUNS.g17.name])].join(' and ')}`, 'warn');
       return false;
     }
@@ -584,7 +587,7 @@ async function main(): Promise<void> {
     hud.setProgress(0.46, 'Loading guns');
     const gunMasks = await loadGunModels(pistol.environment, (f) => hud.setProgress(0.46 + f * 0.17, 'Loading guns'));
     hud.setProgress(0.64, 'Loading dummies');
-    const [dummies, guard] = await Promise.all([loadDummies(pistol.environment), loadGuard(pistol.environment)]);
+    const [dummies, people, props] = await Promise.all([loadDummies(pistol.environment), loadPeople(pistol.environment), loadProps(pistol.environment)]);
     hud.setProgress(0.67, 'Loading arms');
     const arms = await FpsArms.load(pistol.environment);
     await nextFrame();
@@ -608,7 +611,7 @@ async function main(): Promise<void> {
 
     hud.setProgress(0.78, 'Building range');
     await nextFrame();
-    const map = new KillhouseMap(scene, physics, pistol.environment, anisotropy);
+    const map = new KillhouseMap(scene, physics, pistol.environment, anisotropy, props);
     physics.setSpawn(map.spawn.x, map.spawn.z);
     const desk = new DeployDesk(scene, physics);
 
@@ -653,6 +656,7 @@ async function main(): Promise<void> {
       },
     });
 
+    const doors = new Doors(map, props, ballistics);
     const weapon = new WeaponSystem(scene, camera, rig, physics, audio, ballistics, pistol, arms);
     weapon.onShotFired = () => {
       post.kickExposure(0.32 + weapon.lastShotStrength * 0.14);
@@ -670,8 +674,10 @@ async function main(): Promise<void> {
       },
       onLost: (why) => toMainMenu(why),
     });
-    const campaign: Campaign = new Campaign({ scene, camera, rig, physics, map, ballistics, weapon, audio, hud: netHud, career: session.career, guard, civilian: dummies.male.another!, pistol: sparePistol });
-    simpleMaterials = new SimpleMaterials([...['killhouse_map', 'steel_target_range'].flatMap((n) => scene.getObjectByName(n) ?? []), ...[...campaign.guards, campaign.wanted].map((q) => q.body.root)]);
+    const campaign: Campaign = new Campaign({ scene, camera, rig, physics, map, doors, ballistics, weapon, audio, hud: netHud, career: session.career, people, pistol: sparePistol, onStart: () => {
+      if (weapon.gunId !== 'g17') missionGun = weapon.gunId;
+    } });
+    simpleMaterials = new SimpleMaterials([...['killhouse_map', 'steel_target_range'].flatMap((n) => scene.getObjectByName(n) ?? []), ...campaign.pool.map((q) => q.body.root)]);
     const gunsmith = new Gunsmith(app, renderer, pistol, loadouts, (id) => {
       saveLoadouts(loadouts, id);
       chooseGun(id);
@@ -736,6 +742,7 @@ async function main(): Promise<void> {
       gunsmith,
       session,
       campaign,
+      doors,
       popperTotal,
       ...testApi,
     };
@@ -829,7 +836,7 @@ async function main(): Promise<void> {
     if (input.wasPressed('Space') && !physics.climbing) {
       if (!physics.tryClimb(rig.getAimYaw()) && physics.crouch > 0.5) physics.toggleCrouch();
     }
-    if (input.wasPressed('KeyV') && !atDesk && !physics.climbing && weapon.melee()) {
+    if (input.wasPressed('KeyV') && !atDesk && !physics.climbing && !(g.campaign.active && g.campaign.kick()) && weapon.melee()) {
       if (g.campaign.active) g.campaign.melee();
       else if (g.session.online) g.session.send({ t: 'melee' });
     }
@@ -845,15 +852,16 @@ async function main(): Promise<void> {
       lean: input.getLeanAxis(),
       ads: adsReq,
       // Hands are busy while climbing: the gun goes down as in a sprint.
-      sprinting: physics.sprinting || physics.climbing,
+      sprinting: physics.sprinting || physics.climbing || g.campaign.busy,
     });
 
-    GUN_ORDER.forEach((id, i) => {
+    // On a raid the rest of the numbers are gear.
+    (g.campaign.active ? [missionGun, 'g17' as const] : GUN_ORDER).forEach((id, i) => {
       if (input.wasPressed(`Digit${i + 1}`)) switchGun(g, id);
     });
     if (input.wheelStep) {
       const { session } = g;
-      const usable = GUN_ORDER.filter((id) => g.campaign.active && !session.mission ? id === missionGun || id === 'g17' : session.phase !== 'play' || isUnlocked(session.career, id));
+      const usable = GUN_ORDER.filter((id) => g.campaign.active ? id === missionGun || id === 'g17' : session.phase !== 'play' || isUnlocked(session.career, id));
       switchGun(g, usable[(usable.indexOf(weapon.gunId) + input.wheelStep + usable.length) % usable.length]);
     }
     weapon.update(dt, input);
@@ -888,6 +896,7 @@ async function main(): Promise<void> {
     }
 
     map.update(dt, elapsed, g.camera.position);
+    g.doors.update(dt);
     targets.update(dt, elapsed);
     ballistics.update(dt);
   }
@@ -1025,6 +1034,7 @@ async function main(): Promise<void> {
       }
     }
 
+    g.campaign.applyMirror(g.camera);
     // Portal visibility: draw only the room the camera is in plus rooms seen
     // through doorways inside the view frustum. Targets and decals follow the
     // same mask; solids stay raycastable even while hidden so shots resolve.
@@ -1033,7 +1043,10 @@ async function main(): Promise<void> {
     g.ballistics.setVisibilityMask(zoneMask);
     g.audio.listen(g.camera);
     g.session.update(dt, zoneMask, playing && input.isDown('Tab'));
-    if (running) g.campaign.update(dt, zoneMask, input.isDown('KeyX'));
+    if (running) g.campaign.update(dt, zoneMask, {
+      use: input.isDown('KeyX'), shout: input.wasPressed('KeyZ'), bang: input.wasPressed('Digit3'), taser: input.wasPressed('Digit4'), wedge: input.wasPressed('Digit5'),
+      mirror: input.isDown('Digit6'), bandage: input.isDown('Digit7'), jobs: input.isDown('Tab'),
+    });
 
     renderer.shadowMap.needsUpdate = g.weapon.lightLit && (quality === 'high' || frameIndex++ % 2 === 0);
     g.post.render(running ? dt : 0, motion, elapsed);

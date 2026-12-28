@@ -1,5 +1,6 @@
-import { clock, parFor } from '../campaign/Campaign';
+import { clock } from '../campaign/Campaign';
 import { MISSIONS, openMissions, type Mission } from '../campaign/missions';
+import { GRADES } from '../campaign/score';
 import { GUN_ORDER, GUNS } from '../guns/catalog';
 import { MAX_LEVEL, rankFor, UNLOCK_LEVEL, type Career } from '../net/career';
 import { CODE_PATTERN, NAME_MAX, SKINS, type Rules, type Skin } from '../net/shared';
@@ -107,13 +108,13 @@ export function campaignPage(host: HTMLElement, c: Career, gun: string, play: (m
     const go = make('button', { type: 'button', className: 'overlay-gunsmith', textContent: best ? 'Play again' : 'Start', disabled: !open });
     go.addEventListener('click', () => play(m));
     return make('li', { className: open ? '' : 'is-shut' },
-      make('div', {}, make('b', { textContent: `${i + 1}. ${m.name}` }), make('span', { textContent: open ? (best ? `Rating ${c.ratings[m.id] ?? 1} of 3, best time ${clock(best)} (aim for ${clock(parFor(m))})` : `${m.reward} experience`) : 'Finish one more mission first' })),
+      make('div', {}, make('b', { textContent: `${i + 1}. ${m.name}` }), make('span', { textContent: open ? (best ? `Grade ${GRADES[(c.ratings[m.id] ?? 1) - 1]}, best time ${clock(best)}` : `${m.reward} experience`) : 'Finish one more mission first' })),
       make('p', { textContent: m.brief }), go);
   });
   host.replaceChildren(
     backButton(back),
     make('ul', { className: 'mission-list' }, ...rows),
-    make('p', { className: 'menu-note', textContent: `You take the ${gun}${gun === 'G17' ? '' : ' and the G17'}; press G in the range to change guns first. Progress is saved after every objective. Guards hear shots and running, and they lose you in the dark: shoot out a lamp, switch off your light with F.` }),
+    make('p', { className: 'menu-note', textContent: `You take the ${gun}${gun === 'G17' ? '' : ' and the G17'}; press G in the range to change guns first. Shout with Z before you shoot: people who give up are worth far more than dead ones. X opens a door, held it cracks one or cuffs someone; V kicks a door in. 3 flashbang, 4 taser, 5 wedge, 6 mirror under a door, 7 bandage. Tab shows the jobs.` }),
   );
 }
 

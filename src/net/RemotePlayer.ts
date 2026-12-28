@@ -28,6 +28,8 @@ export class RemotePlayer {
   crouch = 0;
   /** Nothing to shoot at: the gun hangs low, the body stands easy. */
   calm = false;
+  /** Nothing in the hands: they hang at the sides. */
+  unarmed = false;
   /** Where the head looks, off the body. */
   glance = 0;
 
@@ -160,6 +162,7 @@ export class RemotePlayer {
     this.clock += dt;
     this.reloadFor = flags & FLAG.reload ? this.reloadFor + dt : 0;
     this.root.visible = zoneVisible;
+    this.holder.visible = !this.unarmed;
     this.glow.visible = alive && (flags & FLAG.light) !== 0;
     const distance = camera.distanceTo(position);
     this.label.visible = alive && distance < 14;
@@ -302,6 +305,12 @@ export class RemotePlayer {
     // Open hands cannot curl, so the fingers cross under the guard and up its far side.
     this.hand(reach.armL, gun!.support, long ? 0.05 : 0.02, long ? -0.012 : -0.02, long ? 0.06 : 0.085, 0.45, long ? CRADLE : LEFT_FINGERS);
     this.refill(reload);
+    if (this.unarmed) for (const [arm, s] of [[reach.armL, 1], [reach.armR, -1]] as const) {
+      const swing = Math.sin(pass) * s * go * (0.1 + 0.12 * sprint);
+      arm.at.copy(body.posed('hips', this.tmp)).add(this.up.set(s * 0.25, -0.02 + Math.abs(swing) * 0.4 + 0.2 * sprint, 0.05 + swing + 0.12 * sprint));
+      arm.bend.set(s * 0.4, 0, -1);
+      arm.point!.set(-s * 0.05, -1 + sprint, 0.15 + sprint).normalize();
+    }
     if (down || this.state.flags & (FLAG.hands | FLAG.cuffed)) this.letGo(dt, yaw);
     else this.dropFor = -1;
     if (this.raised > 0.01 || this.cuffs > 0.01) this.surrender();

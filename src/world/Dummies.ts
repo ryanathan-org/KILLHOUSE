@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { Look } from '../campaign/missions';
 import { Body } from './Body';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone } from 'three/examples/jsm/utils/SkeletonUtils.js';
@@ -25,11 +26,16 @@ export interface DummyModel {
 }
 export type DummyModels = Record<DummyName, DummyModel>;
 
-/** The campaign's armed guard; each call of the result is one more body. */
-export async function loadGuard(env: THREE.Texture | null): Promise<() => Body> {
-  const { scene } = await new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}models/dummies/guard.glb`);
-  dress(scene, env);
-  return () => new Body(clone(scene), 'player_hit');
+const LOOKS: Look[] = ['guard', 'masked', 'casual', 'nathan', 'eric', 'carla', 'claudia', 'sophia'];
+
+/** Everyone met on a raid; each call is one more body with that look. */
+export async function loadPeople(env: THREE.Texture | null): Promise<(look: Look) => Body> {
+  const scenes = new Map(await Promise.all(LOOKS.map(async (look) => {
+    const { scene } = await new GLTFLoader().loadAsync(`${import.meta.env.BASE_URL}models/dummies/${look}.glb`);
+    dress(scene, env);
+    return [look, scene] as const;
+  })));
+  return (look) => new Body(clone(scenes.get(look)!), 'player_hit');
 }
 
 function dress(model: THREE.Object3D, env: THREE.Texture | null): void {

@@ -1,5 +1,5 @@
 import type { Box3 } from 'three';
-import { EAST } from '../world/Compound';
+import { EAST } from '../world/Block';
 import type { Physics } from '../core/Physics';
 
 // Where guards can walk and what they can see in the depot. Both read the same
@@ -26,21 +26,34 @@ export class Nav {
   private readonly settled = new Int32Array(W * D);
   private run = 0;
 
-  constructor(private readonly physics: Physics) {
+  /** `soft`: doors. People open those, so they are no obstacle to walking, only to seeing. */
+  constructor(private readonly physics: Physics, readonly soft = new Set<Box3>()) {
     this.boxes = physics.colliders.filter((b) => b.max.x > X0 - 1 && b.min.x < X0 + 41);
-    for (let j = 0; j < D; j++) for (let i = 0; i < W; i++) {
-      this.open[j * W + i] = physics.canOccupy(X0 + (i + 0.5) * CELL, Z0 + (j + 0.5) * CELL, RADIUS) ? 1 : 0;
-    }
+    this.lifted(() => {
+      for (let j = 0; j < D; j++) for (let i = 0; i < W; i++) {
+        this.open[j * W + i] = physics.canOccupy(X0 + (i + 0.5) * CELL, Z0 + (j + 0.5) * CELL, RADIUS) ? 1 : 0;
+      }
+    });
+  }
+
+  /** Do something with the soft boxes out of the way. */
+  private lifted(work: () => void): void {
+    const was = [...this.soft].map((b) => [b, b.max.y] as const);
+    for (const [b] of was) b.max.y = -10;
+    work();
+    for (const [b, y] of was) b.max.y = y;
   }
 
   /** A crate was shot away or put back: what can be walked on around it has changed. */
   refresh(x: number, z: number): void {
-    for (let dj = -8; dj <= 8; dj++) for (let di = -8; di <= 8; di++) {
-      const c = this.index(x + di * CELL, z + dj * CELL);
-      if (c < 0) continue;
-      const p = this.at(c);
-      this.open[c] = this.physics.canOccupy(p.x, p.z, RADIUS) ? 1 : 0;
-    }
+    this.lifted(() => {
+      for (let dj = -8; dj <= 8; dj++) for (let di = -8; di <= 8; di++) {
+        const c = this.index(x + di * CELL, z + dj * CELL);
+        if (c < 0) continue;
+        const p = this.at(c);
+        this.open[c] = this.physics.canOccupy(p.x, p.z, RADIUS) ? 1 : 0;
+      }
+    });
   }
 
   private index(x: number, z: number): number {

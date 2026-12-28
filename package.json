@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit && tsc -p server",
     "deploy": "npm run build && wrangler deploy -c server/wrangler.toml && wrangler pages deploy dist --project-name killhouse --branch main",
     "rooms": "wrangler dev -c server/wrangler.toml --port 8787",
-    "test": "esbuild server/room.test.ts src/net/career.test.ts src/campaign/Nav.test.ts src/core/Physics.test.ts --bundle --platform=node --format=esm --outdir=node_modules/.cache/tests --out-extension:.js=.mjs --log-level=warning && node node_modules/.cache/tests/server/room.test.mjs && node node_modules/.cache/tests/src/net/career.test.mjs && node node_modules/.cache/tests/src/campaign/Nav.test.mjs && node node_modules/.cache/tests/src/core/Physics.test.mjs"
+    "test": "esbuild server/room.test.ts src/net/career.test.ts src/campaign/Nav.test.ts src/campaign/score.test.ts src/core/Physics.test.ts --bundle --platform=node --format=esm --outdir=node_modules/.cache/tests --out-extension:.js=.mjs --log-level=warning && node node_modules/.cache/tests/server/room.test.mjs && node node_modules/.cache/tests/src/net/career.test.mjs && node node_modules/.cache/tests/src/campaign/Nav.test.mjs && node node_modules/.cache/tests/src/campaign/score.test.mjs && node node_modules/.cache/tests/src/core/Physics.test.mjs"
   },
   "dependencies": {
     "three": "^0.180.0"

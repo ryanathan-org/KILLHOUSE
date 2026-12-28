@@ -90,23 +90,29 @@ export interface Rules {
   mission: number;
 }
 
-/** One guard as the host sees him: slot, x, z, yaw, pitch, lean, crouch, flags, hp, alert, glance. */
+/** One person in the building as the host sees them: slot, x, z, yaw, pitch, lean, crouch, flags, hp, alert, glance, marks (1 gun secured, 2 called in, 4 stunned). */
 export type GuardRow = number[];
 /**
  * Between players on a mission. The room only passes these on: from the host
  * (who runs the guards) to everyone, from anyone else to the host.
  */
 export type CrewMessage =
-  | { k: 'state'; at: number; step: number; seconds: number; aid: number; guards: GuardRow[] }
+  | { k: 'state'; at: number; seconds: number; guards: GuardRow[]; bombs: number[][]; doors?: number[] }
   | { k: 'shot'; g: number; o: Vec3; d: Vec3[] }
   | { k: 'say'; g: number; line: string }
   | { k: 'down'; g: number; by: number; head: boolean; from: [number, number] }
   | { k: 'fail'; why?: string }
   | { k: 'hit'; g: number; part: HitPart; gun: GunId; melee?: boolean }
-  | { k: 'used'; step: number }
-  /** Told the prisoner to wait, or to come along again. */
-  | { k: 'order' }
-  | { k: 'aid'; i: number };
+  /** Hands on: cuff someone, take a gun away, call in a body, cut off a device. */
+  | { k: 'do'; what: 'cuff' | 'gun' | 'report' | 'bomb'; i: number }
+  /** A door's new state (Doors.ts); `kick`: with a boot against it. */
+  | { k: 'door'; i: number; s: number; kick?: boolean }
+  | { k: 'shout'; by: number }
+  | { k: 'bang'; by: number; o: Vec3; v: Vec3 }
+  | { k: 'zap'; by: number; g: number }
+  /** An officer calls the operation done; the host answers with how it went. */
+  | { k: 'end' }
+  | { k: 'over'; grade: string; rating: number; percent: number; lines: [string, number, number][] };
 
 /** Everyone trains together until someone deploys the room from the computer. */
 export type MatchPhase = 'training' | 'count' | 'play' | 'over';

@@ -1115,6 +1115,17 @@ kbd {
 }
 .net[hidden] { display: none; }
 .net-hurt { will-change: opacity; position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 42%, rgba(130, 10, 6, 0.62) 100%); }
+.net-flash { will-change: opacity; position: absolute; inset: 0; opacity: 0; background: #fbfcff; }
+.net-jobs { position: absolute; left: clamp(16px, 2.4vw, 34px); top: 38%; margin: 0; padding: 0; list-style: none; max-width: 300px; font: 500 14px/1.35 var(--font-mono); color: #f2f5f6; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8); }
+.net-jobs li { padding: 3px 0 3px 20px; position: relative; }
+.net-jobs li::before { content: ''; position: absolute; left: 0; top: 7px; width: 9px; height: 9px; border: 1.5px solid currentColor; }
+.net-jobs .is-gear { padding-left: 0; font-size: 12.5px; }
+.net-jobs li:not(.is-gear) + .is-gear { margin-top: 14px; }
+.net-jobs .is-gear::before { display: none; }
+.net-jobs kbd { display: inline-block; min-width: 18px; margin-right: 8px; border: 1px solid rgba(242, 245, 246, 0.6); border-radius: 3px; font: inherit; line-height: 16px; text-align: center; }
+.net-jobs .is-done { opacity: 0.6; }
+.net-jobs .is-done::before { background: currentColor; }
+.net-jobs .is-lost { color: #ff8a7a; text-decoration: line-through; }
 .net-dir { position: absolute; left: 50%; top: 50%; width: 0; height: 0; opacity: 0; transform: rotate(var(--turn, 0)); }
 .net-dir::before { content: ''; position: absolute; left: -46px; top: calc(-1 * min(30vh, 260px)); width: 92px; height: 26px; border-top: 5px solid var(--red); border-radius: 50%; }
 .net-dir.is-on { animation: net-fade 1.4s ease-out; }

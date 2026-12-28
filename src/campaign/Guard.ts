@@ -2,15 +2,17 @@ import * as THREE from 'three';
 import { GUNS } from '../guns/catalog';
 import { RemotePlayer } from '../net/RemotePlayer';
 import { FLAG, INTERP_MS, type GuardRow, type HitPart, type PlayerState, type Vec3 } from '../net/shared';
-import { EAST } from '../world/Compound';
-import type { GuardSpec } from './missions';
+import type { Door, Doors } from '../world/Doors';
+import type { PersonSpec } from './missions';
 import type { Nav, Spot } from './Nav';
 
-// One guard. He only knows what he has seen or heard: `known` is where he
-// believes you are, never where you really are. How it is meant to feel comes
-// from what makes such fights fair and readable: a human pause before the first
-// shot, opening shots that miss, few guards firing at once while the rest move,
-// cover and reloads out of sight, and calls that tell you what they are up to.
+// One person in the building, suspect or resident. A suspect only knows what he
+// has seen or heard: `known` is where he believes you are, never where you
+// really are. How it is meant to feel comes from what makes such fights fair and
+// readable: a human pause before the first shot, opening shots that miss, few of
+// them firing at once while the rest move, cover and reloads out of sight, and
+// calls that tell you what they are up to. Under it all lies `morale`: shouting,
+// bangs, wounds and fallen friends wear it down until the hands go up.
 
 export interface Person {
   id: number;
@@ -28,7 +30,8 @@ export interface Person {
 export interface World {
   nav: Nav;
   guards: Guard[];
-  /** The player this guard is dealing with right now. */
+  doors: Doors;
+  /** The officer this one is dealing with right now. */
   me: Person;
   now: number;
   error: number;
@@ -39,9 +42,15 @@ export interface World {
   say(g: Guard, line: string): void;
   /** Tell the others nearby. */
   alarm(g: Guard, radius: number): void;
+  /** He opens a door that is in his way. */
+  open(g: Guard, d: Door): void;
+  /** Is an officer looking at him? */
+  watched(g: Guard): boolean;
+  /** A suspect's bullet reaches a resident. */
+  harm(by: Guard, victim: Guard, damage: number): void;
 }
 
-type Plan = 'custody' | 'post' | 'check' | 'engage' | 'toCover' | 'cover' | 'peek' | 'hold' | 'flank' | 'hunt';
+type Plan = 'post' | 'check' | 'engage' | 'toCover' | 'cover' | 'peek' | 'hold' | 'flank' | 'hunt';
 
 const pick = <T>(list: T[]): T => list[Math.floor(Math.random() * list.length)];
 const rand = (a: number, b: number): number => a + Math.random() * (b - a);
@@ -62,15 +71,38 @@ export class Guard {
   known: Spot | null = null;
   knownAt = -1e9;
   shootingAt = -1e9;
-  spec!: GuardSpec;
+  spec!: PersonSpec;
+  /** Where he stands until something happens, and the spots he wanders between. */
+  home: Spot = { x: 0, z: 0 };
+  walk: Spot[] = [];
+  private homeYaw = 0;
+  /** 1 fears nothing, 0 gives up. */
+  morale = 1;
   /** Has given up: hands in the air. */
   hands = false;
-  /** Arrested: walks with whoever `target` is, unless told to wait. */
   cuffed = false;
-  waiting = false;
+  /** Gun taken away, body called in. */
+  secured = false;
+  reported = false;
+  /** Blinded, deafened or full of current until then. */
+  stunnedUntil = 0;
+  stunned = false;
+  /** The resident he keeps at gunpoint. */
+  captive: Guard | null = null;
+  /** Someone keeps a gun on this one. */
+  captor: Guard | null = null;
+  private standoff = 0;
+  private provoked = false;
+  private hesitate = 0;
+  /** Only pretending to give up: draws when nobody looks, after this. */
+  private fakeAt = 0;
+  private unseenFor = 0;
   private gaveUpAt = -1e9;
-  private corneredFor = 0;
   private pathAt = 0;
+  private shoutedAt = -1e9;
+  private wavering = 0;
+  private hidden = false;
+  private fear = 0;
 
   x = 0;
   z = 0;
@@ -113,18 +145,37 @@ export class Guard {
     this.body.root.visible = false;
   }
 
+  get civilian(): boolean {
+    return this.spec.role === 'civilian';
+  }
+
+  /** Free to act: not down, not in cuffs, hands not up. */
+  get loose(): boolean {
+    return this.alive && !this.hands && !this.cuffed;
+  }
+
+  /** Armed and in a fight, or about to be. */
+  get threat(): boolean {
+    return this.loose && !this.civilian && this.alert && !this.hesitate && !this.stunned;
+  }
+
   get alive(): boolean {
     return this.active && this.hp > 0;
   }
 
-  place(spec: GuardSpec): void {
+  place(spec: PersonSpec, at: Spot, yaw: number, walk: Spot[] = []): void {
     this.spec = spec;
-    [this.x, this.z, this.yaw] = [spec.x + EAST, spec.z, spec.yaw];
+    [this.x, this.z, this.yaw] = [at.x, at.z, yaw];
+    this.home = { x: at.x, z: at.z };
+    this.homeYaw = yaw;
+    this.walk = walk;
     this.hp = 100;
     this.plan = 'post';
-    this.hands = this.cuffed = this.waiting = false;
-    this.gaveUpAt = -1e9;
-    this.corneredFor = this.pathAt = 0;
+    this.morale = Math.min(1, spec.nerve + rand(-0.12, 0.12));
+    this.hands = this.cuffed = this.secured = this.reported = this.stunned = this.provoked = this.hidden = false;
+    this.captive = this.captor = null;
+    this.stunnedUntil = this.standoff = this.hesitate = this.fakeAt = this.unseenFor = this.wavering = this.fear = 0;
+    this.gaveUpAt = this.shoutedAt = -1e9;
     this.target = this.flags = this.blinded = this.facing = 0;
     this.aware = this.settle = this.pitch = this.lean = this.crouch = this.speed = this.vx = this.vz = this.glance = this.glanceUntil = this.flinch = this.stuck = 0;
     this.reactAt = this.until = this.nextShot = this.burst = this.reloadAt = this.walkStep = 0;
@@ -133,7 +184,7 @@ export class Guard {
     this.knownAt = this.shootingAt = -1e9;
     this.route = [];
     this.ammo = GUNS[spec.gun].stats.magSize;
-    this.active = !spec.after;
+    this.active = true;
     // Two steps, so the body sees a jump and a fresh life.
     this.show(0, false);
     this.show(1, true);
@@ -146,31 +197,35 @@ export class Guard {
     this.flags = flags;
     this.body.take({ ...s, gun: this.spec.gun, p: [this.x, 0, this.z], yaw: this.yaw, pitch: this.pitch, lean: this.lean, flags, alive, hp: this.hp }, now);
     this.body.crouch = this.crouch;
-    this.body.calm = !this.alert;
+    this.body.calm = !this.alert || this.stunned;
     this.body.glance = this.glance;
+    this.body.unarmed = this.civilian || this.secured;
   }
 
   /** What a partner's game needs to draw him. */
   row(slot: number): GuardRow {
     const r = (v: number): number => Math.round(v * 100) / 100;
-    return [slot, r(this.x), r(this.z), r(this.yaw), r(this.pitch), r(this.lean), r(this.crouch), this.flags, Math.max(0, Math.round(this.hp)), this.alert ? 1 : this.waiting ? 2 : 0, r(this.glance)];
+    return [slot, r(this.x), r(this.z), r(this.yaw), r(this.pitch), r(this.lean), r(this.crouch), this.flags, Math.max(0, Math.round(this.hp)), this.alert ? 1 : 0, r(this.glance), (this.secured ? 1 : 0) | (this.reported ? 2 : 0) | (this.stunned ? 4 : 0)];
   }
 
   /** The same guard, run by the partner who hosts the mission. */
-  mirror([, x, z, yaw, pitch, lean, crouch, flags, hp, alert, glance]: GuardRow, now: number): void {
+  mirror([, x, z, yaw, pitch, lean, crouch, flags, hp, alert, glance, marks]: GuardRow, now: number): void {
+    this.secured = (marks & 1) !== 0;
+    this.reported = (marks & 2) !== 0;
+    this.stunned = (marks & 4) !== 0;
     // Shot here already: an older picture of him alive changes nothing.
     if (this.active && this.hp <= 0) return;
     [this.x, this.z, this.yaw, this.pitch, this.lean, this.crouch, this.hp, this.glance] = [x, z, yaw, pitch, lean, crouch, hp, glance];
     this.alert = alert === 1;
-    this.waiting = alert === 2;
     this.flags = flags;
     this.hands = (flags & FLAG.hands) !== 0;
     this.cuffed = (flags & FLAG.cuffed) !== 0;
     this.active = true;
     this.body.take({ ...this.state, gun: this.spec.gun, p: [x, 0, z], yaw, pitch, lean, flags, alive: hp > 0, hp }, now);
     this.body.crouch = crouch;
-    this.body.calm = !this.alert;
+    this.body.calm = !this.alert || this.stunned;
     this.body.glance = glance;
+    this.body.unarmed = this.civilian || this.secured;
   }
 
   draw(dt: number, now: number, camera: THREE.Vector3, visible: boolean, mirrored = false): void {
@@ -190,23 +245,31 @@ export class Guard {
 
   /** A noise. Loud enough and he knows it is trouble. */
   hear(at: Spot, danger: boolean, w: World): void {
-    if (!this.alive || this.hands || this.cuffed) return;
+    if (!this.loose || this.stunned) return;
+    if (this.civilian) {
+      if (danger) this.startle(at, w);
+      return;
+    }
     if (danger) this.rouse(at, w, rand(0.35, 0.8));
     else if (!this.alert) {
       this.aware = Math.min(0.9, this.aware + 0.35);
       this.known = { ...at };
-      if (this.plan === 'post' && this.aware > 0.5 && !this.spec.wanted) {
+      if (this.plan === 'post' && this.aware > 0.5 && !this.captive) {
         this.plan = 'check';
         this.route = [];
         this.until = w.now + 9000;
-        w.say(this, pick(['Hear that?', 'Who is there?', 'Checking a noise']));
+        w.say(this, pick(['Hear that?', 'Who is there?', 'Is that you?']));
       }
     }
   }
 
   /** Told or shown that there is a fight. */
   rouse(at: Spot, w: World, delay: number): void {
-    if (!this.alive || this.hands || this.cuffed) return;
+    if (!this.loose) return;
+    if (this.civilian) {
+      this.startle(at, w);
+      return;
+    }
     // Told, not seen: he knows about where, no better than a few steps.
     if (!this.known || w.now - this.knownAt > 1200) this.known = w.nav.around(at, 0.5, 3) ?? { ...at };
     if (this.alert) return;
@@ -220,11 +283,8 @@ export class Guard {
 
   hurt(part: HitPart, damage: number, from: Spot, w: World): boolean {
     if (!this.alive) return false;
-    const { wanted } = this.spec;
     // The rest of the burst that made him give up does not count.
-    if (wanted && w.now - this.gaveUpAt < 900) return false;
-    // Short of a shot in the head, he drops his gun before he dies.
-    if (wanted && !this.hands && !this.cuffed && part !== 'head') damage = Math.min(damage, this.hp - 35);
+    if (w.now - this.gaveUpAt < 700) return false;
     this.hp -= damage;
     this.body.state.hp = this.hp;
     this.body.hurt(from.x, from.z);
@@ -236,79 +296,169 @@ export class Guard {
       this.sees = false;
       return true;
     }
-    if (this.hands || this.cuffed) return false;
+    if (!this.loose) return false;
+    if (this.civilian) {
+      w.say(this, pick(['Please, no!', 'I am hit! Help!']));
+      this.comply(w);
+      return false;
+    }
+    this.provoked = true;
+    this.hesitate = 0;
+    this.shake(0.28 + damage / 250);
     this.rouse(from, w, 0.25);
     this.known = { ...from };
-    if (wanted && this.hp <= 60) {
+    if (Math.random() < 0.75 - this.morale * 1.3) {
       this.giveUp(w);
       return false;
     }
     if (this.plan !== 'cover' && this.plan !== 'toCover') this.go('toCover', w);
-    w.say(this, pick(['I am hit!', 'Taking fire!']));
+    w.say(this, pick(['I am hit!', 'You shot me!']));
     return false;
   }
 
   /** A bullet went past his head. */
   suppress(w: World): void {
-    if (!this.alive || this.hands || this.cuffed) return;
+    if (!this.loose) return;
+    if (this.civilian) {
+      this.startle(this, w);
+      return;
+    }
+    this.shake(0.03);
     this.settle *= 0.5;
     this.flinch = Math.max(this.flinch, 0.5);
     if (this.plan === 'peek' && Math.random() < 0.6) this.go('cover', w);
   }
 
+  /** Courage lost. */
+  shake(much: number): void {
+    this.morale = Math.max(0, this.morale - much);
+  }
+
   /** Drops the gun and raises his hands. */
   giveUp(w: World): void {
-    if (this.hands || this.cuffed) return;
+    if (!this.loose) return;
     this.hands = true;
     this.alert = this.sees = false;
-    this.aware = 0;
-    this.plan = 'custody';
+    this.aware = this.hesitate = 0;
+    this.plan = 'post';
     this.route = [];
     this.reloadAt = this.reactAt = 0;
     this.gaveUpAt = w.now;
-    w.say(this, pick(['Do not shoot! I give up!', 'All right, all right! I give up!']));
+    // A few keep something in the belt.
+    if (!this.civilian && !this.hidden && !this.spec.name && !this.stunned && Math.random() < 0.14) this.fakeAt = w.now + rand(2500, 7000);
+    w.say(this, this.civilian ? pick(['Okay, okay!', 'Do not shoot!', 'I live here!']) : pick(['Do not shoot! I give up!', 'All right, all right!', 'I am putting it down!']));
   }
 
-  /** In handcuffs, and walking with player `by`. */
-  arrest(by: number): void {
-    this.hands = this.alert = this.sees = this.waiting = false;
+  /** A resident does as told. */
+  private comply(w: World): void {
+    this.giveUp(w);
+  }
+
+  arrest(): void {
+    this.hands = this.alert = this.sees = false;
     this.cuffed = true;
-    this.plan = 'custody';
-    this.target = by;
+    this.stunned = false;
+    this.fakeAt = 0;
     this.route = [];
   }
 
-  /** Hands up he stays where he is; in cuffs he keeps a few steps behind his player. Returns where to look. */
-  private custody(w: World): Spot | null {
-    const { me } = w;
-    if (!this.cuffed || this.waiting) {
+  /** An officer shouts at him from `far` metres, gun up or not. */
+  shouted(by: Person, far: number, w: World): void {
+    if (!this.loose || w.now - this.shoutedAt < 900) return;
+    this.shoutedAt = w.now;
+    if (this.stunned) {
+      if (Math.random() < 0.85) this.giveUp(w);
+      return;
+    }
+    this.shake(rand(0.07, 0.2) * Math.max(0.3, 1.25 - far / 12));
+    if (this.civilian) {
+      if (this.captor?.threat || Math.random() < 1.2 - this.morale) this.comply(w);
+      else w.say(this, pick(['What? Who are you?', 'This is my home!', 'What did I do?', 'You are scaring me!']));
+      return;
+    }
+    this.known = { x: by.x, z: by.z };
+    this.knownAt = w.now;
+    if (!this.alert) {
+      // Caught out: a moment in which anything can happen.
+      this.alert = true;
+      this.aware = 1;
       this.route = [];
-      return me;
+      this.plan = 'hold';
+      this.hesitate = w.now + rand(700, 2300);
+      if (Math.random() < 0.5) w.say(this, pick(['Police?', 'What the...', 'Easy, easy!']));
+    } else if (!this.hesitate && Math.random() < (0.5 - this.morale) * (this.sees ? 1 : 0.6)) this.giveUp(w);
+  }
+
+  /** Light and noise, or current. */
+  stun(seconds: number, fear: number, from: Spot, w: World): void {
+    if (!this.alive || this.cuffed) return;
+    this.shake(fear);
+    this.stunnedUntil = Math.max(this.stunnedUntil, w.now + seconds * 1000);
+    this.stunned = true;
+    this.fakeAt = this.hesitate = 0;
+    if (this.hands) return;
+    this.sees = false;
+    this.settle = 0;
+    this.route = [];
+    if (this.civilian) return;
+    this.provoked = false;
+    this.alert = true;
+    this.aware = 1;
+    this.plan = 'hold';
+    this.known ??= { ...from };
+  }
+
+  /** Residents: something is badly wrong. */
+  private startle(at: Spot, w: World): void {
+    if (this.fear || this.captor) return;
+    this.fear = 1;
+    this.known = { x: at.x, z: at.z };
+    if (Math.random() < 0.55) w.say(this, pick(['What was that?', 'Oh my God!', 'Somebody help!']));
+    if (Math.random() < 0.35) {
+      // Runs for another room.
+      const to = w.nav.around(this, 4, 11);
+      this.route = (to && w.nav.path(this, to, at)) ?? [];
+      if (this.route.length > 8) this.route = [];
     }
-    const far = Math.hypot(me.x - this.x, me.z - this.z);
-    if (far < 1.9) this.route = [];
-    else if (w.now > this.pathAt) {
-      this.pathAt = w.now + 350;
-      this.route = w.nav.path(this, me) ?? this.route;
-    }
-    this.pace = far > 6 ? 4.4 : far > 3 ? 3.1 : 1.7;
-    return this.route.length ? null : me;
+  }
+
+  private still(dt: number, crouch: number, look: Spot | null, w: World): void {
+    this.flinch = Math.max(0, this.flinch - dt * 3);
+    this.pace = this.glance = 0;
+    this.route = [];
+    this.crouch += (crouch - this.crouch) * (1 - Math.exp(-dt * 6));
+    this.lean *= Math.exp(-dt * 8);
+    this.move(dt, look, w);
   }
 
   // --- Thinking ------------------------------------------------------------
 
   think(dt: number, w: World): void {
     if (!this.alive) return;
-    if (this.hands || this.cuffed) {
-      this.flinch = Math.max(0, this.flinch - dt * 3);
-      this.pace = this.glance = 0;
-      const look = this.custody(w);
-      // Ducks while the others shoot.
-      const low = this.hands || w.guards.some((g) => g.alive && w.now - g.shootingAt < 1500 && Math.hypot(g.x - this.x, g.z - this.z) < 16);
-      const to = low ? (this.route.length ? 0.45 : 0.9) : 0;
-      this.crouch += (to - this.crouch) * (1 - Math.exp(-dt * 6));
-      this.lean *= Math.exp(-dt * 8);
-      this.move(dt, look, w);
+    this.stunned = !this.cuffed && w.now < this.stunnedUntil;
+    if (this.stunned) {
+      // Bent over, turning about blindly.
+      const a = this.yaw + 0.5 * Math.sin(w.now / 260 + this.id);
+      this.still(dt, 0.55, { x: this.x - Math.sin(a), z: this.z - Math.cos(a) }, w);
+      return;
+    }
+    if (this.cuffed || this.hands) {
+      if (this.fakeAt) {
+        this.unseenFor = w.watched(this) ? 0 : this.unseenFor + dt;
+        if (w.now > this.fakeAt && this.unseenFor > 0.7 && w.me.alive) {
+          this.hands = false;
+          this.fakeAt = 0;
+          this.hidden = this.provoked = true;
+          this.morale = 0.7;
+          this.rouse(w.me, w, 0.1);
+          return;
+        }
+      }
+      this.still(dt, 1, w.me, w);
+      return;
+    }
+    if (this.civilian) {
+      this.live(dt, w);
       return;
     }
     if (w.now >= this.nextSense) {
@@ -321,16 +471,31 @@ export class Guard {
       this.reloadAt = 0;
       this.ammo = GUNS[this.spec.gun].stats.magSize;
     }
-    if (this.spec.wanted) {
-      // Alone, with someone right on top of him.
-      const alone = !w.guards.some((g) => g !== this && g.alive && Math.hypot(g.x - this.x, g.z - this.z) < 9);
-      const close = this.alert && this.sees && Math.hypot(w.me.x - this.x, w.me.z - this.z) < 5;
-      this.corneredFor = alone && close ? this.corneredFor + dt : 0;
-      if (this.corneredFor > 0.9) {
+    if (!this.sees) this.morale = Math.min(this.spec.nerve, this.morale + dt * 0.012);
+    if (this.hesitate) {
+      if (w.now < this.hesitate) {
+        this.still(dt, 0, this.known, w);
+        return;
+      }
+      this.hesitate = 0;
+      if (Math.random() < 1.12 - this.morale * 1.25) {
+        this.giveUp(w);
+        return;
+      }
+      this.reactAt = w.now + rand(80, 300);
+      this.go('hold', w);
+    }
+    if (this.alert && w.now > this.wavering) {
+      // Out of courage: comes out by himself.
+      this.wavering = w.now + 1500;
+      if (this.morale < 0.14 && Math.random() < 0.35) {
         this.giveUp(w);
         return;
       }
     }
+    if (this.captive?.loose || (this.captive?.alive && this.captive.hands)) {
+      if (this.guardCaptive(dt, w)) return;
+    } else if (this.spec.hunts && !this.sees && w.now - this.knownAt > 3500 && this.prowl(dt, w)) return;
     let lean = 0;
     let crouch = 0;
     let look: Spot | null = null;
@@ -417,6 +582,99 @@ export class Guard {
     this.move(dt, look, w);
   }
 
+  /** Keeps his gun on a hostage. False once there is nothing left to say. */
+  private guardCaptive(dt: number, w: World): boolean {
+    if (!this.alert || this.provoked) return false;
+    if (!this.standoff && !this.sees) {
+      // Trouble somewhere: he stays by her and listens.
+      this.still(dt, 0, this.known, w);
+      return true;
+    }
+    if (!this.standoff) {
+      this.standoff = w.now;
+      w.say(this, pick(['Stay back or she dies!', 'One step and I shoot her!']));
+    }
+    const waited = w.now - this.standoff;
+    // He watches the door, and time runs out for her.
+    if (waited > 9000 && waited - dt * 1000 <= 9000) w.say(this, 'I am not joking! Last warning!');
+    if (waited > 17000 || (this.morale > 0.3 && this.captive!.cuffed)) {
+      this.provoked = true;
+      w.harm(this, this.captive!, 999);
+      this.go('hold', w);
+      return false;
+    }
+    this.still(dt, 0, this.sees || waited > 1500 ? this.known : this.captive, w);
+    return true;
+  }
+
+  /** Goes from resident to resident. False when there is nobody left to go after. */
+  private prowl(dt: number, w: World): boolean {
+    let prey: Guard | null = null;
+    let near = 1e9;
+    for (const g of w.guards) {
+      if (!g.alive || !g.civilian || g.cuffed) continue;
+      const d = Math.hypot(g.x - this.x, g.z - this.z);
+      if (d < near) [prey, near] = [g, d];
+    }
+    if (!prey) return false;
+    this.crouch *= Math.exp(-dt * 8);
+    this.lean *= Math.exp(-dt * 8);
+    const eye = this.eye();
+    const clear = near < 9 && w.nav.sees(eye.x, eye.y, eye.z, prey.x, 1.1, prey.z);
+    if (clear) {
+      this.route = [];
+      this.pace = 0;
+      this.move(dt, prey, w);
+      const off = Math.abs(wrap(yawTo(prey.x - this.x, prey.z - this.z) - this.yaw));
+      if (off < 0.12 && w.now > this.nextShot && !this.reloading(w.now)) {
+        this.nextShot = w.now + rand(420, 900);
+        this.shootingAt = w.now;
+        const to = new THREE.Vector3(prey.x - eye.x, 1 - eye.y, prey.z - eye.z).normalize();
+        to.x += gauss() * 0.04;
+        to.y += gauss() * 0.04;
+        this.body.fired();
+        w.shoot(this, eye.clone(), [to.normalize()]);
+        if (Math.random() < 0.34) w.harm(this, prey, 40);
+      }
+      return true;
+    }
+    this.pace = 2.1;
+    if (!this.route.length || w.now > this.until) {
+      this.until = w.now + 3000;
+      this.route = w.nav.path(this, prey) ?? [];
+      if (!this.route.length) return false;
+    }
+    this.move(dt, null, w);
+    return true;
+  }
+
+  /** A resident: goes about the evening, then hides, runs or freezes. */
+  private live(dt: number, w: World): void {
+    this.flinch = Math.max(0, this.flinch - dt * 3);
+    this.lean = 0;
+    if (this.captor?.threat || this.captor?.stunned) {
+      this.still(dt, 1, this.captor, w);
+      return;
+    }
+    const { me } = w;
+    if (!this.fear && me.alive && w.now >= this.nextSense) {
+      this.nextSense = w.now + 250;
+      const far = Math.hypot(me.x - this.x, me.z - this.z);
+      if (far < 9 && Math.abs(wrap(yawTo(me.x - this.x, me.z - this.z) - this.yaw)) < 1.2 && w.nav.sees(this.x, 1.5, this.z, me.x, 1.4, me.z)) this.startle(me, w);
+    }
+    this.pace = 0;
+    this.peer(w);
+    let look: Spot | null = null;
+    if (!this.fear) look = this.calm(w);
+    else {
+      this.pace = 3.6;
+      look = this.known;
+    }
+    const low = this.fear && !this.route.length ? (this.id % 3 ? 0.95 : 0.1) : 0;
+    this.crouch += (low - this.crouch) * (1 - Math.exp(-dt * 5));
+    this.move(dt, look, w);
+  }
+
   /** Posts, rounds and odd noises, before he knows of anyone. Returns where to look. */
   private calm(w: World): Spot | null {
     if (this.plan === 'check' && this.known) {
@@ -431,7 +689,7 @@ export class Guard {
             this.plan = 'post';
             this.known = null;
             this.aware = 0.2;
-            this.route = w.nav.path(this, { x: this.spec.x + EAST, z: this.spec.z }) ?? [];
+            this.route = w.nav.path(this, this.home) ?? [];
           }
           return null;
         }
@@ -440,8 +698,8 @@ export class Guard {
     }
     this.pace = 1.25;
     if (this.route.length) return null;
-    const { walk } = this.spec;
-    if (walk) {
+    const { walk } = this;
+    if (walk.length) {
       if (!this.facing) {
         // At a stop: turn to the most open side and stand there looking.
         let far = 0;
@@ -454,15 +712,14 @@ export class Guard {
         this.until = w.now + rand(3000, 6500);
       }
       if (w.now < this.until) return { x: this.x - Math.sin(this.facing) * 3, z: this.z - Math.cos(this.facing) * 3 };
-      const stops: [number, number][] = [[this.spec.x, this.spec.z], ...walk];
+      const stops = [this.home, ...walk];
       this.walkStep = (this.walkStep + 1) % stops.length;
-      const [x, z] = stops[this.walkStep];
-      this.route = w.nav.path(this, { x: x + EAST, z }) ?? [];
+      this.route = w.nav.path(this, stops[this.walkStep]) ?? [];
       this.facing = 0;
       return null;
     }
     // On post: the feet stay, the head does the looking.
-    return { x: this.x - Math.sin(this.spec.yaw), z: this.z - Math.cos(this.spec.yaw) };
+    return { x: this.x - Math.sin(this.homeYaw), z: this.z - Math.cos(this.homeYaw) };
   }
 
   /** Look about in unhurried steps; straight ahead as soon as there is someone to watch. */
@@ -477,8 +734,8 @@ export class Guard {
 
   /** Start a plan. */
   private go(plan: Plan, w: World, keepRoute = false): void {
-    // He hides in his office; the hunting is for the others.
-    if (this.spec.wanted && (plan === 'hunt' || plan === 'flank')) plan = 'hold';
+    // Some sit tight; the hunting is for the others.
+    if ((this.spec.name || this.captive) && (plan === 'hunt' || plan === 'flank')) plan = 'hold';
     this.plan = plan;
     if (!keepRoute) this.route = [];
     this.stuck = 0;
@@ -571,7 +828,7 @@ export class Guard {
       if (this.alert) return;
       this.aware = Math.max(0, this.aware - dt * 0.12);
       // A friend on the floor needs no explaining.
-      const down = w.guards.find((g) => g.active && g.hp <= 0 && Math.hypot(g.x - this.x, g.z - this.z) < 9 &&
+      const down = w.guards.find((g) => g.active && g.hp <= 0 && !g.civilian && Math.hypot(g.x - this.x, g.z - this.z) < 9 &&
         Math.abs(wrap(yawTo(g.x - this.x, g.z - this.z) - this.yaw - this.glance * 0.7)) < 1 && w.nav.sees(eye.x, eye.y, eye.z, g.x, 0.4, g.z));
       if (!down) return;
       this.rouse(down, w, rand(0.6, 1.1));
@@ -583,7 +840,7 @@ export class Guard {
       // Close and in front is noticed at once, far off to the side takes a second or two.
       this.aware += dt / ((0.12 + far * 0.055 + off * 0.5) * (1 + 0.6 * me.crouch));
       if (this.aware < 1) {
-        if (this.aware > 0.45 && this.plan === 'post' && !this.spec.wanted) {
+        if (this.aware > 0.45 && this.plan === 'post' && !this.captive) {
           this.known = { x: me.x, z: me.z };
           this.plan = 'check';
           this.sweep = 0;
@@ -595,13 +852,13 @@ export class Guard {
       this.known = { x: me.x, z: me.z };
       this.knownAt = w.now;
       this.rouse(me, w, rand(0.4, 0.75));
-      w.say(this, pick(['Contact!', 'Intruder!', 'There!']));
+      w.say(this, pick(['Police!', 'Cops! Cops!', 'They are inside!']));
       w.alarm(this, 15);
     }
     if (w.now - this.knownAt > 2500) {
       // Found again: a shorter pause, and the word goes out.
       this.reactAt = w.now + rand(220, 420);
-      w.say(this, pick(['Got him!', 'I see him!', 'Over there!']));
+      w.say(this, pick(['There he is!', 'I see him!', 'Over there!']));
       w.alarm(this, 15);
     }
     this.sees = true;
@@ -667,7 +924,16 @@ export class Guard {
     this.vz += ((far > 1e-3 ? ((next!.z - this.z) / far) * want : 0) - this.vz) * swing;
     this.speed = Math.hypot(this.vx, this.vz);
     if (next) {
-      if (far > 1e-3) {
+      const door = w.doors.between(this.x, this.z, next.x, next.z);
+      if (door) {
+        // Up to it, open it, and through once it has swung.
+        this.vx = this.vz = 0;
+        if (door.wedged) this.route = [];
+        else if (w.now > this.pathAt) {
+          this.pathAt = w.now + 700;
+          w.open(this, door);
+        }
+      } else if (far > 1e-3) {
         let nx = this.x + this.vx * dt;
         let nz = this.z + this.vz * dt;
         if (!w.nav.free(nx, nz)) {

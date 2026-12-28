@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Physics } from '../core/Physics';
 import { Breakables } from './Breakables';
-import { buildCompound, COMPOUND_PORTALS, COMPOUND_ZONES } from './Compound';
+import { BLOCK_PORTALS, BLOCK_ZONES, buildBlock } from './Block';
+import type { Props } from './Props';
 import {
   getCinderBlockTextures,
   getConcreteTextures,
@@ -176,7 +177,7 @@ const ZONES: ZoneDef[] = [
   { id: ZONE.WingGear, minX: -29, maxX: -17, minZ: -27, maxZ: -19 },
   { id: ZONE.WingArmory, minX: 17, maxX: 29, minZ: -19, maxZ: -11 },
   { id: ZONE.WingStore, minX: 17, maxX: 29, minZ: -27, maxZ: -19 },
-  ...COMPOUND_ZONES,
+  ...BLOCK_ZONES,
 ];
 
 /** Doorway portals: `along: 'x'` is a wall plane z = pos with the opening on
@@ -189,6 +190,8 @@ interface PortalDef {
   pos: number;
   min: number;
   max: number;
+  /** The door that can shut it. */
+  door?: number;
 }
 
 const PORTALS: PortalDef[] = [
@@ -221,7 +224,7 @@ const PORTALS: PortalDef[] = [
   // Wing partition walls (z = -19)
   { a: ZONE.WingAmmo, b: ZONE.WingGear, along: 'x', pos: -19, min: -24.9, max: -23.3 },
   { a: ZONE.WingArmory, b: ZONE.WingStore, along: 'x', pos: -19, min: 22.9, max: 24.5 },
-  ...COMPOUND_PORTALS,
+  ...BLOCK_PORTALS,
 ];
 
 export const ZONE_ALL = (1 << ZONES.length) - 1;
@@ -620,7 +623,7 @@ export class KillhouseMap {
   private readonly chainLinkGeometry = new THREE.TorusGeometry(0.028, 0.0075, 5, 10);
   private readonly env: THREE.Texture | null;
 
-  constructor(scene: THREE.Scene, physics: Physics, environment?: THREE.Texture | null, anisotropy = 8) {
+  constructor(scene: THREE.Scene, physics: Physics, environment: THREE.Texture | null, anisotropy: number, props: Props) {
     this.physics = physics;
     this.env = environment ?? null;
     this.group.name = 'killhouse_map';
@@ -1013,7 +1016,7 @@ export class KillhouseMap {
     this.buildDeepRange();
     this.buildWings();
     this.buildRealismDetails();
-    buildCompound(this, H);
+    buildBlock(this, props);
     this.batchStaticGeometry();
   }
 
@@ -1748,7 +1751,9 @@ export class KillhouseMap {
   // Hanging cage lamps
   // -------------------------------------------------------------------------
 
-  addLamp(x: number, z: number, color: number, base: number, mode: 0 | 1 | 2, seed: number, sway = 0, y = H): void {
+  private readonly clothShade = new THREE.MeshStandardMaterial({ color: 0xcdb58c, emissive: 0xffb469, emissiveIntensity: 0.35, roughness: 0.95, side: THREE.DoubleSide });
+
+  addLamp(x: number, z: number, color: number, base: number, mode: 0 | 1 | 2, seed: number, sway = 0, y = H, home = false): { root: THREE.Object3D; color: THREE.Color } {
     const m = this.mats;
     const root = new THREE.Group();
     root.position.set(x, y, z);
@@ -1761,16 +1766,17 @@ export class KillhouseMap {
     canopy.position.y = -0.025;
     root.add(canopy);
 
-    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.315, 0.25, 22, 1, true), m.lampShade);
+    // At home a cloth shade instead of a wire cage.
+    const shade = new THREE.Mesh(new THREE.CylinderGeometry(home ? 0.15 : 0.085, home ? 0.25 : 0.315, 0.25, 22, 1, true), home ? this.clothShade : m.lampShade);
     shade.position.y = -0.62;
     root.add(shade);
     const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.085, 0.075, 16), m.lampShade);
     cap.position.y = -0.49;
-    root.add(cap);
+    if (!home) root.add(cap);
     const rim = new THREE.Mesh(new THREE.TorusGeometry(0.315, 0.011, 6, 26), m.darkSteel);
     rim.rotation.x = Math.PI / 2;
     rim.position.y = -0.745;
-    root.add(rim);
+    if (!home) root.add(rim);
 
     const bulbMat = new THREE.MeshStandardMaterial({
       color: 0x24221e,
@@ -1783,7 +1789,7 @@ export class KillhouseMap {
     bulb.position.y = -0.71;
     root.add(bulb);
 
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 6 && !home; i++) {
       const a = (i / 6) * Math.PI * 2;
       this.strut(
         root,
@@ -1797,11 +1803,11 @@ export class KillhouseMap {
     const ring = new THREE.Mesh(this.cageRingGeometry, m.darkSteel);
     ring.rotation.x = Math.PI / 2;
     ring.position.y = -0.79;
-    root.add(ring);
+    if (!home) root.add(ring);
     const ring2 = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.007, 5, 18), m.darkSteel);
     ring2.rotation.x = Math.PI / 2;
     ring2.position.y = -0.875;
-    root.add(ring2);
+    if (!home) root.add(ring2);
 
     const glowMat = new THREE.SpriteMaterial({
       map: this.glowTex,
@@ -1843,6 +1849,7 @@ export class KillhouseMap {
       glow.visible = !broken;
       this.poolTimer = 0;
     }));
+    return lamp;
   }
 
   private buildLamps(): void {
@@ -2833,7 +2840,7 @@ export class KillhouseMap {
     return mask;
   }
 
-  private trackZoneObject(obj: THREE.Object3D, mask: number): void {
+  trackZoneObject(obj: THREE.Object3D, mask: number): void {
     obj.userData.zoneMask = mask;
     this.zoneObjects.push({ obj, mask });
     if (this.visibleZoneMask !== ZONE_ALL) obj.visible = (mask & this.visibleZoneMask) !== 0;
@@ -2947,6 +2954,7 @@ export class KillhouseMap {
         const lo = Math.max(Math.min(a1, a2), st.lo);
         const hi = Math.min(Math.max(a1, a2), st.hi);
         if (hi - lo < 1e-4) continue;
+        if (portal.door !== undefined && this.shutDoors.has(portal.door)) continue;
         mask |= 1 << other;
         if (contains(conesByZone[other], lo, hi)) continue;
         conesByZone[other].push({ lo, hi });
@@ -2960,6 +2968,12 @@ export class KillhouseMap {
     }
     return mask;
   }
+
+  /** Small things that change with time: a car's flashing lights. */
+  readonly ticks: ((t: number) => void)[] = [];
+
+  /** Doors nobody can see through right now. */
+  readonly shutDoors = new Set<number>();
 
   get visibleZones(): number {
     return this.visibleZoneMask;
@@ -3170,6 +3184,7 @@ export class KillhouseMap {
   update(dt: number, elapsed: number, viewPosition?: THREE.Vector3): void {
     const t = elapsed;
     this.breakables.update(dt);
+    for (const tick of this.ticks) tick(t);
     if (viewPosition) this.viewPos.copy(viewPosition);
     for (const lamp of this.lamps) {
       let f = 0.94 + 0.06 * Math.sin(t * 1.7 + lamp.seed * 5.1);

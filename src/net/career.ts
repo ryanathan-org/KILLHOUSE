@@ -97,20 +97,18 @@ export interface MatchResult {
 }
 
 /** A finished campaign mission. Doing one again pays about a third. */
-export function finishMission(c: Career, id: string, seconds: number, reward: number, kills: number, headshots: number, rating = 1): MatchResult {
+export function finishMission(c: Career, id: string, seconds: number, reward: number, arrests: number, kills: number, rating = 1): MatchResult {
   const again = id in c.missions;
   const better = Math.max(0, rating - (c.ratings[id] ?? 1));
   return pay(c, ([
     ['Mission complete', again ? Math.round(reward / 3) : reward],
-    [`${kills} ${kills === 1 ? 'guard' : 'guards'} down`, kills * (again ? 8 : 25)],
-    [`${headshots} ${headshots === 1 ? 'headshot' : 'headshots'}`, headshots * (again ? 5 : 15)],
-    ['Rating bonus', better * 100],
+    [`${arrests} ${arrests === 1 ? 'arrest' : 'arrests'}`, arrests * (again ? 8 : 25)],
+    ['Better grade', better * 50],
   ] as [string, number][]).filter(([, xp]) => xp), () => {
     const time = Math.max(1, Math.round(seconds));
     c.missions[id] = again ? Math.min(c.missions[id], time) : time;
     c.ratings[id] = Math.max(c.ratings[id] ?? 0, rating);
     c.kills += kills;
-    c.headshots += headshots;
   });
 }
 

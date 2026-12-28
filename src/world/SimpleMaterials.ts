@@ -43,6 +43,7 @@ export class SimpleMaterials {
             polygonOffsetFactor: full.polygonOffsetFactor,
             polygonOffsetUnits: full.polygonOffsetUnits,
           });
+          simple.onBeforeCompile = full.onBeforeCompile;
           made.set(full, simple);
         }
         this.swaps.push({ mesh: o, full, simple });

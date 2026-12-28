@@ -361,6 +361,11 @@ export class WeaponSystem {
     return this.gun.hasLight;
   }
 
+  /** Hands are on something else: the trigger does nothing. */
+  stowed = false;
+  /** Not drawn at all. */
+  hidden = false;
+
   /** True while the weapon light needs its shadow map. */
   get lightLit(): boolean {
     return this.spotLight.intensity > 0;
@@ -465,7 +470,8 @@ export class WeaponSystem {
     this.camera.updateMatrixWorld(true);
 
     // A click is remembered briefly. Holding only fires while held, so one tap is one bullet.
-    if (input.wasPressed('Mouse0')) this.fireBuffer = 0.14;
+    if (this.stowed) this.fireBuffer = 0;
+    else if (input.wasPressed('Mouse0')) this.fireBuffer = 0.14;
     else if (this.def.auto && this.ammo > 0 && input.isMouseDown(0)) this.fireBuffer = Math.max(this.fireBuffer, 0.001);
     else if (this.rig.sprintBlend < 0.3) this.fireBuffer = Math.max(0, this.fireBuffer - stepDt);
 
@@ -487,7 +493,7 @@ export class WeaponSystem {
     // A lit reticle is collimated: only an eye behind the sight can see it.
     if (this.gun.reticle) this.gun.reticle.visible = this.rig.adsBlend > 0.6;
     // Behind magnified glass the scope view replaces the gun.
-    this.gunPivot.visible = this.arms.root.visible = this.scopeBlend < 0.6;
+    this.gunPivot.visible = this.arms.root.visible = this.scopeBlend < 0.6 && !this.hidden;
     this.updateDust(stepDt);
   }
 

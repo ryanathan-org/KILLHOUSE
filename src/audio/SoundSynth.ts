@@ -11,6 +11,7 @@ const TAKES = {
   mag_out: 1, mag_in: 1, bolt: 1, rack: 1, shell_in: 1, clip_ping: 1, casing: 2,
   g18_dry_fire: 1, g18_mag_insert: 1, g18_mag_release: 1, g18_slide_forward: 1,
   concrete: 3, wood: 3, metal: 3, body: 2, steel: 1, drum: 1, glass: 3, break: 2, dink: 1, step: 8,
+  open: 3, shut: 3, rattle: 1, latch: 1, creak: 1, police: 1, officer_down: 1, toc_clear: 1, toc_secured: 1, scream: 1, yell: 2,
 } as const;
 type Voice = keyof typeof TAKES;
 
@@ -432,6 +433,12 @@ export class SoundSynth {
     this.noiseBurst(t, 0.05, { type: 'bandpass', freq: 900, q: 1.1, peak: 0.32, wet: 0.2, attack: 0.001 });
   }
 
+  /** A device counting down somewhere. */
+  beep(at: THREE.Vector3): void {
+    if (!this.ctx) return;
+    this.tone('square', 1960, 1960, 0.06, 0.05 * this.nearness(at) ** 1.5, this.now + 0.01, 0.3, 0.003, 0.9);
+  }
+
   resetBeep(): void {
     const t = this.now + 0.06;
     this.tone('square', 880, 880, 0.07, 0.08, t, 0.25, 0.003, 0.9);
@@ -501,6 +508,29 @@ export class SoundSynth {
   /** A case bouncing on concrete. */
   shellTinkle(volume: number, pitch: number, at: THREE.Vector3): void {
     this.playAt('casing', volume * 1.7, at, pitch);
+  }
+
+  /** A door at a point: what it sounds like depends on what was done to it. */
+  door(what: 'open' | 'shut' | 'creak' | 'rattle' | 'latch' | 'kick', at: THREE.Vector3, steel: boolean): void {
+    if (what === 'kick') {
+      this.playAt('break', 1, at, 0.72);
+      this.playAt(steel ? 'drum' : 'shut', 1, at, 0.7);
+      return;
+    }
+    this.playAt(what, { open: 0.5, shut: 0.55, creak: 0.35, rattle: 0.5, latch: 0.4 }[what], at, steel ? 0.8 : 1);
+  }
+
+  /** Someone's voice, in the building or, without a place, in our ear. */
+  voice(who: 'police' | 'officer_down' | 'toc_clear' | 'toc_secured' | 'scream' | 'yell', at?: THREE.Vector3, rate = 1, muffled = false): void {
+    this.play(who, 0.75 * (at ? this.nearness(at) * 1.2 : 0.6), rate, at ? 0.35 : 0.02, 0, at, true, muffled);
+  }
+
+  /** A flashbang. `ears` 0..1: how much of it we got ourselves. */
+  bang(at: THREE.Vector3, ears: number): void {
+    this.playAt('r870', 1.9, at, 0.62);
+    this.playAt('ak47', 1.4, at, 0.8);
+    if (!this.ctx || ears < 0.1) return;
+    this.tone('sine', 5200, 5100, 1.4 + 2.6 * ears, 0.05 * ears, this.now + 0.05, 0, 0.05, 1);
   }
 
   uiClick(): void {

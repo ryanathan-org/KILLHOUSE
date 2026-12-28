@@ -18,8 +18,10 @@ export interface NetFrame {
 
 const TEMPLATE = /* html */ `
   <div class="net-hurt"></div>
+  <div class="net-flash"></div>
   <div class="net-dir"></div>
   <div class="net-top"><b></b><span></span></div>
+  <ul class="net-jobs"></ul>
   <div class="net-kills" aria-live="polite"></div>
   <div class="net-mark"><i></i><i></i><i></i><i></i></div>
   <div class="net-banner"><b></b><span></span></div>
@@ -35,6 +37,7 @@ export class NetHud {
   private readonly root = document.createElement('div');
   private hurtLevel = 0;
   private boardKey = '';
+  private jobsKey = '';
   private bannerTimer = 0;
   private bannerUntil = 0;
 
@@ -106,6 +109,16 @@ export class NetHud {
     el.classList.add('is-on');
   }
 
+  /** Blinded by a flashbang, 0..1. */
+  flash(much: number): void {
+    const el = this.q('.net-flash');
+    el.style.transition = 'none';
+    el.style.opacity = String(Math.min(1, much));
+    void el.offsetWidth;
+    el.style.transition = `opacity ${1.2 + 3.2 * much}s cubic-bezier(.7,0,.6,1)`;
+    el.style.opacity = '0';
+  }
+
   alive(): void {
     this.hurtLevel = 0;
   }
@@ -144,12 +157,23 @@ export class NetHud {
   }
 
   /** The campaign's screen: objective, health and the end card. */
-  mission(f: { top: string; sub: string; partners: string; hp: number; down: boolean; card: boolean }): void {
+  mission(f: { top: string; sub: string; partners: string; hp: number; down: boolean; card: boolean; gear: [string, string][]; jobs: { text: string; state: 'open' | 'done' | 'lost' }[] }): void {
     this.root.hidden = false;
     this.root.classList.add('is-mission');
     this.text('.net-top b', f.top);
     this.text('.net-top span', [f.sub, f.partners].filter(Boolean).join('  /  '));
     this.q('.net-hp').hidden = false;
+    const key = JSON.stringify([f.jobs, f.gear]);
+    if (key !== this.jobsKey) {
+      this.jobsKey = key;
+      this.q('.net-jobs').replaceChildren(
+        ...f.jobs.map((j) => Object.assign(document.createElement('li'), { className: `is-${j.state}`, textContent: j.text })),
+        ...f.gear.map(([k, what]) => {
+          const li = Object.assign(document.createElement('li'), { className: 'is-gear', textContent: what });
+          li.prepend(Object.assign(document.createElement('kbd'), { textContent: k }));
+          return li;
+        }));
+    }
     this.health(f.hp, f.down);
     if (f.card || performance.now() > this.bannerUntil) this.q('.net-banner').classList.remove('is-on');
     this.q('.net-board').classList.toggle('is-on', f.card);
@@ -166,6 +190,8 @@ export class NetHud {
   update(f: NetFrame): void {
     this.root.hidden = false;
     this.root.classList.remove('is-mission');
+    this.q('.net-jobs').replaceChildren();
+    this.jobsKey = '';
     // One against one shows our score first.
     const [mine, theirs] = [f.players.find((p) => p.id === f.me), f.players.find((p) => p.id !== f.me)];
     const duel = f.rules.mode === 'duel' && mine && theirs;

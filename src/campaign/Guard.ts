@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GUNS } from '../guns/catalog';
 import { RemotePlayer } from '../net/RemotePlayer';
-import { FLAG, INTERP_MS, type HitPart, type PlayerState, type Vec3 } from '../net/shared';
+import { FLAG, INTERP_MS, type GuardRow, type HitPart, type PlayerState, type Vec3 } from '../net/shared';
 import { EAST } from '../world/Compound';
 import type { GuardSpec } from './missions';
 import type { Nav, Spot } from './Nav';
@@ -12,11 +12,22 @@ import type { Nav, Spot } from './Nav';
 // shot, opening shots that miss, few guards firing at once while the rest move,
 // cover and reloads out of sight, and calls that tell you what they are up to.
 
+export interface Person {
+  id: number;
+  x: number;
+  z: number;
+  headX: number;
+  headZ: number;
+  speed: number;
+  alive: boolean;
+  lit: boolean;
+}
+
 export interface World {
   nav: Nav;
   guards: Guard[];
-  /** The player. */
-  me: { x: number; z: number; headX: number; headZ: number; speed: number; alive: boolean; lit: boolean };
+  /** The player this guard is dealing with right now. */
+  me: Person;
   now: number;
   error: number;
   /** May this guard shoot now? At most a few do at the same time. */
@@ -58,6 +69,11 @@ export class Guard {
   private lean = 0;
   private crouch = 0;
   private speed = 0;
+  private vx = 0;
+  private vz = 0;
+  /** Where the head looks, off the body; it moves long before the feet do. */
+  private glance = 0;
+  private glanceUntil = 0;
   private route: Spot[] = [];
   private pace = 0;
   private until = 0;
@@ -68,6 +84,11 @@ export class Guard {
   private ammo = 0;
   private reloadAt = 0;
   private flinch = 0;
+  /** Which player he is after. */
+  target = 0;
+  private flags = 0;
+  private blinded = 0;
+  private facing = 0;
   private nextSense = 0;
   private walkStep = 0;
   private cover: { at: Spot; peek: Spot } | null = null;
@@ -91,7 +112,8 @@ export class Guard {
     [this.x, this.z, this.yaw] = [spec.x + EAST, spec.z, spec.yaw];
     this.hp = 100;
     this.plan = 'post';
-    this.aware = this.settle = this.pitch = this.lean = this.crouch = this.speed = this.flinch = this.stuck = 0;
+    this.target = this.flags = this.blinded = this.facing = 0;
+    this.aware = this.settle = this.pitch = this.lean = this.crouch = this.speed = this.vx = this.vz = this.glance = this.glanceUntil = this.flinch = this.stuck = 0;
     this.reactAt = this.until = this.nextShot = this.burst = this.reloadAt = this.walkStep = 0;
     this.alert = this.sees = false;
     this.known = this.cover = null;
@@ -100,21 +122,42 @@ export class Guard {
     this.ammo = GUNS[spec.gun].stats.magSize;
     this.active = !spec.after;
     // Two steps, so the body sees a jump and a fresh life.
-    this.show(0, 0, false);
-    this.show(0, 1, true);
+    this.show(0, false);
+    this.show(1, true);
   }
 
-  private show(dt: number, now: number, alive: boolean): void {
+  private show(now: number, alive: boolean): void {
     const s = this.state;
     const fight = this.alert && this.plan !== 'hunt';
     const flags = (fight && !this.reloading(now) ? FLAG.aim : 0) | (this.speed > 3.3 ? FLAG.sprint : 0) | (this.reloading(now) ? FLAG.reload : 0);
+    this.flags = flags;
     this.body.take({ ...s, gun: this.spec.gun, p: [this.x, 0, this.z], yaw: this.yaw, pitch: this.pitch, lean: this.lean, flags, alive, hp: this.hp }, now);
     this.body.crouch = this.crouch;
-    void dt;
+    this.body.calm = !this.alert;
+    this.body.glance = this.glance;
   }
 
-  draw(dt: number, now: number, camera: THREE.Vector3, visible: boolean): void {
-    this.show(dt, now, this.hp > 0);
+  /** What a partner's game needs to draw him. */
+  row(slot: number): GuardRow {
+    const r = (v: number): number => Math.round(v * 100) / 100;
+    return [slot, r(this.x), r(this.z), r(this.yaw), r(this.pitch), r(this.lean), r(this.crouch), this.flags, Math.max(0, Math.round(this.hp)), this.alert ? 1 : 0, r(this.glance)];
+  }
+
+  /** The same guard, run by the partner who hosts the mission. */
+  mirror([, x, z, yaw, pitch, lean, crouch, flags, hp, alert, glance]: GuardRow, now: number): void {
+    // Shot here already: an older picture of him alive changes nothing.
+    if (this.active && this.hp <= 0) return;
+    [this.x, this.z, this.yaw, this.pitch, this.lean, this.crouch, this.hp, this.glance] = [x, z, yaw, pitch, lean, crouch, hp, glance];
+    this.alert = alert === 1;
+    this.active = true;
+    this.body.take({ ...this.state, gun: this.spec.gun, p: [x, 0, z], yaw, pitch, lean, flags, alive: hp > 0, hp }, now);
+    this.body.crouch = crouch;
+    this.body.calm = !this.alert;
+    this.body.glance = glance;
+  }
+
+  draw(dt: number, now: number, camera: THREE.Vector3, visible: boolean, mirrored = false): void {
+    if (!mirrored) this.show(now, this.hp > 0);
     this.body.update(dt, now + INTERP_MS, camera, visible && this.active);
   }
 
@@ -147,7 +190,8 @@ export class Guard {
   /** Told or shown that there is a fight. */
   rouse(at: Spot, w: World, delay: number): void {
     if (!this.alive) return;
-    if (!this.known || w.now - this.knownAt > 1200) this.known = { ...at };
+    // Told, not seen: he knows about where, no better than a few steps.
+    if (!this.known || w.now - this.knownAt > 1200) this.known = w.nav.around(at, 0.5, 3) ?? { ...at };
     if (this.alert) return;
     this.alert = true;
     this.aware = 1;
@@ -160,6 +204,8 @@ export class Guard {
   hurt(part: HitPart, damage: number, from: Spot, w: World): boolean {
     if (!this.alive) return false;
     this.hp -= damage;
+    this.body.state.hp = this.hp;
+    this.body.hurt(from.x, from.z);
     this.flinch = 1;
     this.settle *= 0.3;
     this.nextShot = Math.max(this.nextShot, w.now + (part === 'legs' ? 250 : 380));
@@ -201,6 +247,7 @@ export class Guard {
     let crouch = 0;
     let look: Spot | null = null;
     this.pace = 0;
+    this.peer(w);
 
     if (!this.alert) look = this.calm(w);
     else if (w.now < this.reactAt) {
@@ -247,7 +294,7 @@ export class Guard {
             break;
           }
           crouch = this.sweep < 0.5 ? 0.6 : 0;
-          if (this.sweep > 0.45 && w.now - this.knownAt < 4000) this.fire(w, true);
+          if (this.sweep > 0.45 && this.blinded < 6 && w.now - this.knownAt < 2600) this.fire(w, true);
           if (this.ammo < 3) this.startReload(w);
           if (w.now > this.until && !this.reloading(w.now)) this.go(this.mayFlank(w) ? 'flank' : 'hunt', w);
           break;
@@ -263,7 +310,7 @@ export class Guard {
           else {
             look = { x: this.x - Math.sin(this.sweep), z: this.z - Math.cos(this.sweep) };
             if (w.now > this.until) this.go('hunt', w);
-            else if (Math.random() < dt * 1.2) this.sweep = this.yaw + rand(-1.4, 1.4);
+            else if (Math.random() < dt * 0.6) this.sweep = this.yaw + rand(-1.4, 1.4);
           }
           break;
         }
@@ -298,7 +345,7 @@ export class Guard {
             this.aware = 0.2;
             this.route = w.nav.path(this, { x: this.spec.x + EAST, z: this.spec.z }) ?? [];
           }
-          return { x: this.x - Math.sin(this.yaw + Math.sin(w.now / 700) * 0.4), z: this.z - Math.cos(this.yaw + Math.sin(w.now / 700) * 0.4) };
+          return null;
         }
       }
       return this.route.length ? null : this.known;
@@ -306,18 +353,38 @@ export class Guard {
     this.pace = 1.25;
     if (this.route.length) return null;
     const { walk } = this.spec;
-    if (walk && w.now > this.until) {
+    if (walk) {
+      if (!this.facing) {
+        // At a stop: turn to the most open side and stand there looking.
+        let far = 0;
+        for (let a = 0; a < 6.2; a += 0.52) {
+          let d = 1;
+          while (d < 12 && w.nav.free(this.x - Math.sin(a) * d, this.z - Math.cos(a) * d)) d += 1;
+          d += Math.random() * 3;
+          if (d > far) [far, this.facing] = [d, a + 0.001];
+        }
+        this.until = w.now + rand(3000, 6500);
+      }
+      if (w.now < this.until) return { x: this.x - Math.sin(this.facing) * 3, z: this.z - Math.cos(this.facing) * 3 };
       const stops: [number, number][] = [[this.spec.x, this.spec.z], ...walk];
       this.walkStep = (this.walkStep + 1) % stops.length;
       const [x, z] = stops[this.walkStep];
       this.route = w.nav.path(this, { x: x + EAST, z }) ?? [];
-      this.until = w.now + 1000 * (this.route.length ? 14 : 4);
+      this.facing = 0;
       return null;
     }
-    // On post: shift the gaze a little.
-    const base = walk ? this.yaw : this.spec.yaw;
-    const turn = base + (walk ? 0 : Math.sin(w.now / 2600 + this.id) * 0.55);
-    return { x: this.x - Math.sin(turn), z: this.z - Math.cos(turn) };
+    // On post: the feet stay, the head does the looking.
+    return { x: this.x - Math.sin(this.spec.yaw), z: this.z - Math.cos(this.spec.yaw) };
+  }
+
+  /** Look about in unhurried steps; straight ahead as soon as there is someone to watch. */
+  private peer(w: World): void {
+    if (this.alert && this.plan !== 'hunt') this.glance = 0;
+    else if (w.now > this.glanceUntil) {
+      const wide = this.plan === 'post' && !this.route.length ? 1.05 : 0.6;
+      this.glance = Math.random() < 0.35 ? 0 : rand(-wide, wide);
+      this.glanceUntil = w.now + (this.alert || this.plan === 'check' ? rand(600, 1500) : rand(1500, 4500));
+    }
   }
 
   /** Start a plan. */
@@ -331,6 +398,7 @@ export class Guard {
     if (plan === 'cover') this.until = now + rand(500, 1700);
     if (plan === 'peek') this.until = now + rand(1300, 2600);
     if (plan === 'hold') {
+      this.blinded = 0;
       this.until = now + rand(2200, 5200);
       this.sweep = Math.random();
     }
@@ -402,7 +470,7 @@ export class Guard {
     const dx = me.headX - this.x;
     const dz = me.headZ - this.z;
     const far = Math.hypot(dx, dz);
-    const off = Math.abs(wrap(yawTo(dx, dz) - this.yaw));
+    const off = Math.abs(wrap(yawTo(dx, dz) - this.yaw - this.glance * 0.7));
     const eye = this.eye();
     // Dark corners hide you, unless your own light gives you away.
     const range = me.lit ? (this.alert ? 34 : 22) : this.alert ? 16 : 8.5;
@@ -410,7 +478,15 @@ export class Guard {
       (w.nav.sees(eye.x, eye.y, eye.z, me.headX, 1.6, me.headZ) || w.nav.sees(eye.x, eye.y, eye.z, me.x, 1.05, me.z));
     this.sees = false;
     if (!clear) {
-      if (!this.alert) this.aware = Math.max(0, this.aware - dt * 0.12);
+      if (this.alert) return;
+      this.aware = Math.max(0, this.aware - dt * 0.12);
+      // A friend on the floor needs no explaining.
+      const down = w.guards.find((g) => g.active && g.hp <= 0 && Math.hypot(g.x - this.x, g.z - this.z) < 9 &&
+        Math.abs(wrap(yawTo(g.x - this.x, g.z - this.z) - this.yaw - this.glance * 0.7)) < 1 && w.nav.sees(eye.x, eye.y, eye.z, g.x, 0.4, g.z));
+      if (!down) return;
+      this.rouse(down, w, rand(0.6, 1.1));
+      w.say(this, pick(['Man down!', 'We have a body here!']));
+      w.alarm(this, 12);
       return;
     }
     if (!this.alert) {
@@ -474,6 +550,7 @@ export class Guard {
     to.normalize();
     const list = [to];
     for (let i = 1; i < def.pellets; i++) list.push(to.clone().addScaledVector(right, gauss() * 0.04).add(new THREE.Vector3(0, gauss() * 0.04, 0)).normalize());
+    if (blind && this.blinded++ === 0) w.say(this, pick(['Keep his head down!', 'Covering fire!']));
     this.ammo--;
     this.burst--;
     this.shootingAt = w.now;
@@ -492,22 +569,32 @@ export class Guard {
   private move(dt: number, look: Spot | null, w: World): void {
     const next = this.route[0];
     const pace = this.reloading(w.now) ? Math.min(this.pace, 2.4) : this.pace;
-    const want = next && pace && w.now >= this.reactAt ? pace : 0;
-    this.speed += (want - this.speed) * (1 - Math.exp(-dt * 7));
+    const far = next ? Math.hypot(next.x - this.x, next.z - this.z) : 0;
+    // A hit breaks the stride, and nobody stops dead at full speed.
+    const want = next && pace && w.now >= this.reactAt ? Math.min(pace, this.route.length > 1 ? pace : 0.6 + far * 3.5) * (1 - 0.7 * this.flinch) : 0;
+    const swing = 1 - Math.exp(-dt * 7);
+    this.vx += ((far > 1e-3 ? ((next!.x - this.x) / far) * want : 0) - this.vx) * swing;
+    this.vz += ((far > 1e-3 ? ((next!.z - this.z) / far) * want : 0) - this.vz) * swing;
+    this.speed = Math.hypot(this.vx, this.vz);
     if (next) {
-      const dx = next.x - this.x;
-      const dz = next.z - this.z;
-      const far = Math.hypot(dx, dz);
-      const step = Math.min(far, this.speed * dt);
       if (far > 1e-3) {
-        const nx = this.x + (dx / far) * step;
-        const nz = this.z + (dz / far) * step;
+        let nx = this.x + this.vx * dt;
+        let nz = this.z + this.vz * dt;
+        if (!w.nav.free(nx, nz)) {
+          // The curve would clip something: straight on instead.
+          const step = Math.min(far, this.speed * dt);
+          nx = this.x + ((next.x - this.x) / far) * step;
+          nz = this.z + ((next.z - this.z) / far) * step;
+        }
         const blocked = w.guards.some((g) => g !== this && g.alive && Math.hypot(g.x - nx, g.z - nz) < 0.55 && Math.hypot(g.x - nx, g.z - nz) < Math.hypot(g.x - this.x, g.z - this.z));
         const onMe = Math.hypot(w.me.x - nx, w.me.z - nz) < 0.6;
-        if (blocked || onMe) this.stuck += dt;
+        if (blocked || onMe) {
+          this.stuck += dt;
+          this.vx = this.vz = 0;
+        }
         else [this.x, this.z] = [nx, nz];
       }
-      if (far < 0.12) this.route.shift();
+      if (far < 0.14 || (far < 0.45 && this.route.length > 1 && w.nav.straight(this, this.route[1]))) this.route.shift();
       // Two men in one doorway: the one who has waited goes another way.
       if (this.stuck > 0.8) {
         this.stuck = 0;

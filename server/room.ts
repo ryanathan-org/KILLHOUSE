@@ -1,8 +1,9 @@
 import { GUN_ORDER, GUNS } from '../src/guns/catalog';
+import { MISSIONS } from '../src/campaign/missions';
 import map from '../src/net/map.json';
 import {
-  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EYE_HEIGHT, FLAG, GUN_DAMAGE, MAX_HEALTH, MAX_LEAN, MAX_PLAYERS,
-  MAX_REWIND_MS, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, SILENCE_MS, SKINS, SPRINT_SPEED,
+  BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EAST, EYE_HEIGHT, FLAG, GUN_DAMAGE, MAX_HEALTH, MAX_LEAN, MAX_PLAYERS,
+  MAX_REWIND_MS, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, REVIVE_HP, REVIVE_RANGE, SILENCE_MS, SKINS, SPRINT_SPEED,
   TRAINING_SPAWNS,
   type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Vec3,
 } from '../src/net/shared';
@@ -12,7 +13,11 @@ import {
 
 const FLAG_MASK = FLAG.sprint | FLAG.aim | FLAG.reload | FLAG.light;
 /** Messages a client may send per second before it is cut off. */
-const MESSAGE_LIMIT = 120;
+const MESSAGE_LIMIT = 160;
+/** Furthest anyone can be from the middle of the range. */
+const FAR = 160;
+/** Props in the depot are numbered after the ones in map.json. */
+const MAX_PROPS = 1000;
 
 interface Past {
   at: number;
@@ -47,7 +52,9 @@ export class Room {
   private readonly players = new Map<number, Player>();
   private readonly broken = new Set<number>();
   private phase: MatchPhase = 'training';
-  private rules: Rules = { mode: 'duel', friendly: false };
+  private rules: Rules = { mode: 'duel', friendly: false, mission: 0 };
+  /** Who runs the guards in a career mission. */
+  private host = 0;
   private ends = 0;
   private nextId = 1;
   private last = 0;
@@ -72,6 +79,10 @@ export class Room {
     if (!p) return;
     this.players.delete(id);
     if (p.ready) this.all({ t: 'leave', id, name: p.state.name });
+    if (this.career && id === this.host && this.players.size) {
+      this.enter('training', this.last);
+      this.all({ t: 'note', text: `${p.state.name} ran the mission and left` });
+    }
     if (!this.players.size) {
       this.phase = 'training';
       this.ends = 0;
@@ -79,10 +90,15 @@ export class Room {
     }
   }
 
+  /** A career mission is on. */
+  private get career(): boolean {
+    return this.phase === 'play' && this.rules.mode === 'career';
+  }
+
   /** Returns false when the client should be dropped. */
   message(id: number, text: string, now: number): boolean {
     const p = this.players.get(id);
-    if (!p || text.length > 2000) return false;
+    if (!p || text.length > 3000) return false;
     if (now - p.windowAt > 1000) {
       p.windowAt = now;
       p.messages = 0;
@@ -111,7 +127,7 @@ export class Room {
     if (this.ready().length === 1) this.setRules(m.rules);
     // A duel is for two: a third player turns it into a free for all.
     else if (this.phase === 'play' && this.rules.mode === 'duel') this.rules = { ...this.rules, mode: 'free' };
-    this.tell(p, { t: 'welcome', rules: this.rules, id: p.state.id, now, phase: this.phase, ends: this.ends, broken: [...this.broken], players: this.states() });
+    this.tell(p, { t: 'welcome', rules: this.rules, host: this.host, id: p.state.id, now, phase: this.phase, ends: this.ends, broken: [...this.broken], players: this.states() });
     for (const o of this.players.values()) if (o !== p && o.ready) {
       this.tell(o, { t: 'join', id: p.state.id, name: p.state.name });
       this.tell(o, { t: 'rules', rules: this.rules });
@@ -123,7 +139,7 @@ export class Room {
     const s = p.state;
     switch (m.t) {
       case 'move': {
-        if (!vec(m.p, 100) || !finite(m.yaw, 1e4) || !finite(m.pitch, 2) || !finite(m.lean, MAX_LEAN) || !finite(m.flags, 255) || !s.alive) return;
+        if (!vec(m.p, FAR) || !finite(m.yaw, 1e4) || !finite(m.pitch, 2) || !finite(m.lean, MAX_LEAN) || !finite(m.flags, 255) || !s.alive) return;
         if (GUN_ORDER.includes(m.gun)) s.gun = m.gun;
         s.yaw = m.yaw;
         s.pitch = m.pitch;
@@ -151,7 +167,7 @@ export class Room {
         this.shot(p, m, now);
         return;
       case 'break':
-        if (!Number.isInteger(m.id) || m.id < 0 || m.id >= map.props || this.broken.has(m.id) || !s.alive) return;
+        if (!Number.isInteger(m.id) || m.id < 0 || m.id >= (this.career ? MAX_PROPS : map.props) || this.broken.has(m.id) || !s.alive) return;
         this.broken.add(m.id);
         this.all({ t: 'break', id: m.id }, p);
         return;
@@ -164,7 +180,10 @@ export class Room {
         if (!this.atComputer(p)) return;
         if (this.phase === 'count') this.enter('training', now, false);
         else if (this.phase !== 'training') return;
-        else if (this.ready().length < 2) this.tell(p, { t: 'note', text: 'Deploying needs a second player' });
+        else if (this.rules.mode === 'career') {
+          this.host = p.state.id;
+          this.enter('count', now);
+        } else if (this.ready().length < 2) this.tell(p, { t: 'note', text: 'Deploying needs a second player' });
         else if (this.rules.mode === 'duel' && this.ready().length > 2) this.tell(p, { t: 'note', text: '1v1 is for two players. Switch to free for all.' });
         else this.enter('count', now);
         return;
@@ -174,7 +193,36 @@ export class Room {
         this.all({ t: 'rules', rules: this.rules });
         return;
       case 'end':
-        if (this.phase === 'play') this.enter('over', now);
+        if (this.phase === 'play') this.enter(this.career ? 'training' : 'over', now);
+        return;
+      case 'crew':
+        if (!this.career || !m.m || typeof m.m !== 'object') return;
+        if (s.id === this.host) this.all({ t: 'crew', from: s.id, m: m.m }, p);
+        else {
+          const host = this.players.get(this.host);
+          if (host) this.tell(host, { t: 'crew', from: s.id, m: m.m });
+        }
+        return;
+      case 'vitals':
+        if (!this.career || !s.alive || !finite(m.hp, MAX_HEALTH)) return;
+        s.hp = Math.max(0, m.hp);
+        s.alive = s.hp > 0;
+        if (!s.alive) s.deaths += 1;
+        return;
+      case 'revive': {
+        const q = this.players.get(m.id);
+        if (!this.career || !s.alive || !q?.ready || q.state.alive || Math.hypot(q.state.p[0] - s.p[0], q.state.p[2] - s.p[2]) > REVIVE_RANGE + 0.7) return;
+        q.state.alive = true;
+        q.state.hp = REVIVE_HP;
+        q.movedAt = now;
+        this.tell(q, { t: 'up', hp: REVIVE_HP, by: s.name });
+        return;
+      }
+      case 'again':
+        if (!this.career || s.id !== this.host || !MISSIONS[m.mission]) return;
+        this.rules = { ...this.rules, mission: m.mission };
+        this.all({ t: 'rules', rules: this.rules });
+        this.enter('play', now);
         return;
       case 'ping':
         if (!finite(m.c, 1e15)) return;
@@ -189,12 +237,12 @@ export class Room {
 
   private setRules(r: Rules | undefined): void {
     if (!r || typeof r !== 'object') return;
-    this.rules = { mode: r.mode === 'free' ? 'free' : 'duel', friendly: r.friendly === true };
+    this.rules = { mode: r.mode === 'free' || r.mode === 'career' ? r.mode : 'duel', friendly: r.friendly === true, mission: MISSIONS[r.mission] ? r.mission : 0 };
   }
 
   private shot(p: Player, m: ClientMessage & { t: 'shot' }, now: number): void {
     const s = p.state;
-    if (!s.alive || !GUN_ORDER.includes(m.gun) || !vec(m.o, 100) || !finite(m.at, 1e15) || !Array.isArray(m.d)) return;
+    if (!s.alive || !GUN_ORDER.includes(m.gun) || !vec(m.o, FAR) || !finite(m.at, 1e15) || !Array.isArray(m.d)) return;
     const gun = GUNS[m.gun];
     if (!m.d.length || m.d.length > gun.pellets) return;
     for (const d of m.d) if (!vec(d, 1.01) || Math.abs(Math.hypot(...d) - 1) > 0.01) return;
@@ -206,6 +254,8 @@ export class Room {
     s.gun = m.gun;
     p.protectedUntil = 0;
     this.all({ t: 'shot', id: s.id, o: m.o, d: m.d, gun: m.gun }, p);
+    // Partners cannot hurt each other; the host judges hits on guards.
+    if (this.career) return;
     const match = this.phase === 'play';
     if (!match && !(this.rules.friendly && this.phase !== 'over')) return;
 
@@ -251,15 +301,16 @@ export class Room {
     const dt = Math.min(0.5, (now - (this.last || now)) / 1000);
     this.last = now;
     for (const [id, p] of this.players) if (now - p.windowAt > SILENCE_MS) this.leave(id);
-    if (this.phase === 'count' && this.ready().length < 2) this.enter('training', now, false);
-    else if (this.phase === 'play' && this.ready().length < 2) this.enter('over', now);
+    const enough = this.rules.mode === 'career' ? this.players.has(this.host) : this.ready().length >= 2;
+    if (this.phase === 'count' && !enough) this.enter('training', now, false);
+    else if (this.phase === 'play' && !enough) this.enter('over', now);
     else if (this.ends && now >= this.ends) this.enter(this.phase === 'count' ? 'play' : this.phase === 'play' ? 'over' : 'training', now);
     for (const p of this.players.values()) {
       const s = p.state;
       if (!p.ready) continue;
       if (p.respawnAt && now >= p.respawnAt && this.phase !== 'over') this.spawn(p, now);
       // A duel round has no second wind.
-      if (s.alive && !(this.phase === 'play' && this.rules.mode === 'duel') && s.hp < MAX_HEALTH && now - p.hurtAt > REGEN_DELAY * 1000) s.hp = Math.min(MAX_HEALTH, s.hp + REGEN_PER_SECOND * dt);
+      if (s.alive && !(this.phase === 'play' && this.rules.mode !== 'free') && s.hp < MAX_HEALTH && now - p.hurtAt > REGEN_DELAY * 1000) s.hp = Math.min(MAX_HEALTH, s.hp + REGEN_PER_SECOND * dt);
     }
     this.all({ t: 'state', now, players: this.states() });
   }
@@ -269,7 +320,7 @@ export class Room {
     const seconds = { training: 0, count: COUNT_SECONDS, play: 0, over: BREAK_SECONDS }[phase];
     this.ends = seconds ? now + seconds * 1000 : 0;
     const best = this.ready().sort((a, b) => b.state.kills - a.state.kills || a.state.deaths - b.state.deaths)[0];
-    this.all({ t: 'phase', phase, ends: this.ends, ...(phase === 'over' && best ? { winner: best.state.id } : {}) });
+    this.all({ t: 'phase', phase, ends: this.ends, host: this.host, ...(phase === 'over' && best ? { winner: best.state.id } : {}) });
     if (!fresh || (phase !== 'play' && phase !== 'training')) return;
     this.broken.clear();
     for (const p of this.ready()) {
@@ -282,13 +333,14 @@ export class Room {
 
   private spawn(p: Player, now: number): void {
     const others = this.ready().filter((o) => o !== p && o.state.alive);
-    const spots = this.phase === 'play' || this.phase === 'over' ? map.spawns : TRAINING_SPAWNS.map(([x, z]) => [x, z, 0]);
+    const { start } = MISSIONS[this.rules.mission];
+    const spots = this.career ? [0, 1, -1, 2, -2, 3, -3, 4].map((side) => [start[0] + EAST + side, start[1], start[2]]) : this.phase === 'play' || this.phase === 'over' ? map.spawns : TRAINING_SPAWNS.map(([x, z]) => [x, z, 0]);
     // Far from everyone in a match; just not on top of anyone in training.
     let best = spots[0];
     let score = -1;
     for (const spot of spots) {
       const near = Math.min(30, ...others.map((o) => Math.hypot(o.state.p[0] - spot[0], o.state.p[2] - spot[1])));
-      const v = this.phase === 'play' ? near + Math.random() * 6 : near >= 0.8 ? 1 : 0;
+      const v = this.phase === 'play' && !this.career ? near + Math.random() * 6 : near >= 0.8 ? 1 : 0;
       if (v > score) [best, score] = [spot, v];
     }
     const s = p.state;
@@ -301,7 +353,7 @@ export class Room {
     p.past = [{ at: now, p: s.p, lean: [0, 0] }];
     p.movedAt = p.arriving = now;
     p.respawnAt = 0;
-    p.protectedUntil = this.phase === 'play' ? now + PROTECT_SECONDS * 1000 : 0;
+    p.protectedUntil = this.phase === 'play' && !this.career ? now + PROTECT_SECONDS * 1000 : 0;
     this.tell(p, { t: 'spawn', p: s.p, yaw: s.yaw });
   }
 

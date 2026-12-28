@@ -3,8 +3,9 @@ import type { SoundSynth } from '../audio/SoundSynth';
 import type { BodycamRig } from '../camera/BodycamRig';
 import type { Physics } from '../core/Physics';
 import { GUNS } from '../guns/catalog';
+import type { GunId } from '../guns/catalog';
 import { finishMission, saveCareer, type Career } from '../net/career';
-import { GUN_DAMAGE, PART_SCALE, rayPlayer, type HitPart, type Vec3 } from '../net/shared';
+import { GUN_DAMAGE, PART_SCALE, rayPlayer, REVIVE_RANGE, type CrewMessage, type HitPart, type Vec3 } from '../net/shared';
 import type { NetHud } from '../ui/NetHud';
 import type { Ballistics } from '../weapon/Ballistics';
 import type { PistolAsset } from '../weapon/ProceduralPistol';
@@ -12,7 +13,7 @@ import type { WeaponSystem } from '../weapon/WeaponSystem';
 import type { Body } from '../world/Body';
 import { EAST, roomAt } from '../world/Compound';
 import { zoneMaskAt, type KillhouseMap } from '../world/KillhouseMap';
-import { Guard, type World } from './Guard';
+import { Guard, type Person, type World } from './Guard';
 import { MISSIONS, type Mission } from './missions';
 import { Nav, type Spot } from './Nav';
 
@@ -20,6 +21,9 @@ import { Nav, type Spot } from './Nav';
 const GUARD_SCALE: Record<HitPart, number> = { ...PART_SCALE, torso: 1.4 };
 const MY_SCALE: Record<HitPart, number> = { head: 1.6, torso: 1, legs: 0.75 };
 const REACH = 1.7;
+const REVIVE_SECONDS = 3;
+/** Pictures of the guards sent to partners, per second. */
+const CREW_RATE = 15;
 const FIRST_ID = 1000;
 const CREW = Math.max(...MISSIONS.map((m) => m.guards.length));
 
@@ -38,15 +42,57 @@ export interface CampaignParts {
   pistol: PistolAsset;
 }
 
-/** Single player: one mission in the depot at a time. */
+/** Someone on the mission with us. */
+export interface Mate extends Person {
+  name: string;
+  hp: number;
+  sprinting: boolean;
+}
+
+/** The room, as a mission sees it. The host's game runs the guards; the others draw what it tells them. */
+export interface Crew {
+  readonly host: boolean;
+  readonly me: number;
+  readonly hostName: string;
+  mates(): Mate[];
+  send(m: CrewMessage): void;
+  vitals(hp: number): void;
+  revive(id: number): void;
+  again(mission: number): void;
+}
+
+/** Where a retry picks up: the moment the last objective was done. */
+interface Checkpoint {
+  step: number;
+  seconds: number;
+  kills: number;
+  headshots: number;
+  dead: boolean[];
+  aid: boolean[];
+  at: Spot;
+  yaw: number;
+}
+
+/** One mission in the depot at a time, alone or with the others in a room. */
 export class Campaign {
-  phase: 'off' | 'play' | 'dead' | 'done' = 'off';
+  /** `down`: shot, but a partner may still help us up. */
+  phase: 'off' | 'play' | 'down' | 'dead' | 'done' = 'off';
   mission: Mission = MISSIONS[0];
   step = 0;
   hp = 100;
   readonly nav: Nav;
   readonly guards: Guard[];
 
+  private crew: Crew | null = null;
+  private mates: Mate[] = [];
+  private sendIn = 0;
+  private stepsIn = 0;
+  private helping: Mate | null = null;
+  private saved: Checkpoint | null = null;
+  private retries = 0;
+  private taken = 0;
+  private readonly brokenSeen: boolean[] = [];
+  private readonly propAt: Spot[] = [];
   private seconds = 0;
   private kills = 0;
   private headshots = 0;
@@ -133,13 +179,19 @@ export class Campaign {
 
     this.world = {
       nav: this.nav, guards: this.guards, now: 0, error: 1,
-      me: { x: 0, z: 0, headX: 0, headZ: 0, speed: 0, alive: true, lit: false },
+      me: { id: 0, x: 0, z: 0, headX: 0, headZ: 0, speed: 0, alive: true, lit: false },
       token: (g) => {
         const busy = this.guards.filter((o) => o !== g && o.alive && this.world.now - o.shootingAt < 1000);
-        return busy.length < this.mission.shooters;
+        return busy.length < this.mission.shooters + this.mates.length;
       },
-      shoot: (g, origin, directions) => this.guardShot(g, origin, directions),
-      say: (g, line) => this.say(g, line),
+      shoot: (g, origin, directions) => {
+        this.guardShot(g, origin, directions);
+        this.crew?.send({ k: 'shot', g: this.guards.indexOf(g), o: short(origin), d: directions.map(short) });
+      },
+      say: (g, line) => {
+        this.say(g, line);
+        this.crew?.send({ k: 'say', g: this.guards.indexOf(g), line });
+      },
       alarm: (g, radius) => {
         for (const o of this.guards) if (o !== g && Math.hypot(o.x - g.x, o.z - g.z) < radius) o.rouse(g.known ?? g, this.world, 0.5 + Math.random() * 0.8);
       },
@@ -147,8 +199,13 @@ export class Campaign {
     const first = weapon.onShotFired;
     weapon.onShotFired = (origin, pellets) => {
       first?.(origin, pellets);
-      if (this.phase === 'play') this.myShot(origin, pellets);
+      if (this.phase === 'play' && !this.guest) this.noise(origin, pellets, 32 * weapon.loudness);
     };
+    for (const prop of map.breakables.props) {
+      const c = prop.box.getCenter(this.tmp);
+      this.propAt.push({ x: c.x, z: c.z });
+      this.brokenSeen.push(prop.broken);
+    }
   }
 
   get active(): boolean {
@@ -156,63 +213,94 @@ export class Campaign {
   }
 
   get alive(): boolean {
-    return this.phase !== 'dead';
+    return this.phase !== 'dead' && this.phase !== 'down';
   }
 
-  /** The end card is up and waits for a key. */
+  /** A partner runs the guards. */
+  private get guest(): boolean {
+    return this.crew !== null && !this.crew.host;
+  }
+
+  /** The end card is up; it takes the key once a held X has had time to let go. */
   get over(): boolean {
     return (this.phase === 'dead' || this.phase === 'done') && this.overAt > 0 && performance.now() - this.overAt > 900;
   }
 
   /** How far down after being shot, 0..1. */
   get fallen(): number {
-    return this.phase === 'dead' ? Math.min(1, (performance.now() - this.diedAt) / 450) : 0;
+    return !this.alive ? Math.min(1, (performance.now() - this.diedAt) / 450) : 0;
   }
 
   get prompt(): string | null {
     const o = this.mission.objectives[this.step];
+    if (this.phase === 'play' && this.helping) return this.hold > 0 ? `Helping ${this.helping.name} ${Math.round((this.hold / REVIVE_SECONDS) * 100)}%` : `Hold: Help ${this.helping.name} up`;
     if (this.phase !== 'play' || !this.near || o?.kind !== 'use') return null;
     return this.hold > 0 ? `${o.verb} ${Math.round((this.hold / o.seconds) * 100)}%` : `Hold: ${o.verb}`;
   }
 
-  start(mission: Mission): void {
+  start(mission: Mission, crew: Crew | null = null, from: Checkpoint | null = null): void {
     const { physics, rig, map, weapon, hud } = this.on;
     this.mission = mission;
+    this.crew = crew;
+    this.mates = [];
+    this.helping = null;
+    this.saved = from;
+    this.diedAt = 0;
+    this.retries = from ? this.retries + 1 : 0;
+    if (!from) this.taken = 0;
     this.phase = 'play';
     this.hp = 100;
-    this.step = this.seconds = this.kills = this.headshots = this.hold = this.overAt = this.quietFor = 0;
-    const [x, z, yaw] = mission.start;
-    physics.setSpawn(x + EAST, z);
-    rig.reset(yaw, 0);
+    this.hold = this.overAt = this.quietFor = 0;
+    this.step = from?.step ?? 0;
+    this.seconds = from?.seconds ?? 0;
+    this.kills = from?.kills ?? 0;
+    this.headshots = from?.headshots ?? 0;
+    // In a room the server has already put us at the gate.
+    if (!crew) {
+      const [x, z, yaw] = mission.start;
+      physics.setSpawn(from?.at.x ?? x + EAST, from?.at.z ?? z);
+      rig.reset(from?.yaw ?? yaw, 0);
+    }
     map.breakables.reset(physics.position);
     weapon.restock();
     this.guards.forEach((g, i) => {
       if (mission.guards[i]) g.place(mission.guards[i]);
-      else g.active = false;
+      if (!mission.guards[i] || this.guest || from?.dead[i]) g.active = false;
+      else if (from) g.active = (mission.guards[i].after ?? 0) <= from.step;
     });
     this.world.error = mission.error;
     mission.aid.forEach(([ax, az], i) => this.aid[i].position.set(ax + EAST, 0, az));
-    this.aid.forEach((a, i) => (a.userData.out = i >= mission.aid.length));
+    this.aid.forEach((a, i) => (a.userData.out = i >= mission.aid.length || !!from?.aid[i]));
     const uses = mission.objectives.filter((o) => o.kind === 'use');
     this.trackers.forEach((t) => (t.userData.set = false));
+    mission.objectives.slice(0, this.step).filter((o) => o.kind === 'use' && o.item === 'tracker').forEach((o, i) => {
+      if (o.kind !== 'use') return;
+      this.trackers[i].userData.set = true;
+      this.trackers[i].position.set(o.at[0] + EAST, o.at[1] + 0.02, o.at[2]);
+    });
     this.laptop.userData.set = uses.some((o) => o.item === 'log');
     for (const o of uses) if (o.item === 'log') {
       this.laptop.position.set(o.at[0] + EAST, o.at[1], o.at[2]);
       this.laptop.rotation.y = -Math.PI / 2;
     }
     hud.hide();
-    hud.banner(mission.name, mission.objectives[0].text, 4200);
+    hud.banner(mission.name, mission.objectives[this.step].text, 4200);
   }
 
   /** The key on the end card: again, or on to the next one. */
   next(): void {
     const i = MISSIONS.indexOf(this.mission);
-    this.start(this.phase === 'done' ? (MISSIONS[i + 1] ?? MISSIONS[0]) : this.mission);
+    const to = this.phase === 'done' ? (i + 1) % MISSIONS.length : i;
+    if (this.crew) {
+      if (this.crew.host) this.crew.again(to);
+    } else this.start(MISSIONS[to], null, this.phase === 'dead' ? this.saved : null);
   }
 
   stop(): void {
     if (!this.active) return;
     this.phase = 'off';
+    this.crew = null;
+    this.mates = [];
     for (const g of this.guards) {
       g.active = false;
       g.body.root.visible = false;
@@ -225,26 +313,48 @@ export class Campaign {
 
   /** Our bullet met part of a guard. */
   struck(id: number, piece: THREE.Object3D): void {
-    const g = this.guards[id - FIRST_ID];
+    const slot = id - FIRST_ID;
+    const g = this.guards[slot];
     if (!g?.alive || this.phase !== 'play') return;
     const bone = piece.parent?.name ?? '';
     const part: HitPart = /head|neck/.test(bone) ? 'head' : /leg|shin|foot/.test(bone) ? 'legs' : 'torso';
-    const { physics, weapon, hud, audio } = this.on;
-    const dead = g.hurt(part, GUN_DAMAGE[weapon.gunId] * GUARD_SCALE[part], { x: physics.position.x, z: physics.position.z }, this.world);
-    hud.hit(part === 'head', dead);
+    const { weapon, hud, audio, physics } = this.on;
+    hud.hit(part === 'head', false);
     audio.hitMark(part === 'head');
-    if (!dead) return;
-    this.kills++;
-    if (part === 'head') this.headshots++;
-    hud.feed(['Guard down', part === 'head' ? '  headshot' : ''], 'mine');
+    if (this.guest) this.crew!.send({ k: 'hit', g: slot, part, gun: weapon.gunId });
+    else this.wound(slot, part, weapon.gunId, this.crew?.me ?? 0, physics.position);
+  }
+
+  /** Host: someone's bullet does its damage. */
+  private wound(slot: number, part: HitPart, gun: GunId, by: number, from: Spot): void {
+    const g = this.guards[slot];
+    if (!g?.alive) return;
+    g.target = by;
+    if (!g.hurt(part, GUN_DAMAGE[gun] * GUARD_SCALE[part], from, this.world)) return;
+    const head = part === 'head';
+    this.dropped(by, head);
+    this.crew?.send({ k: 'down', g: slot, by, head, from: [from.x, from.z] });
     for (const o of this.guards) if (o.alive && Math.hypot(o.x - g.x, o.z - g.z) < 9 && this.nav.sees(o.x, 1.5, o.z, g.x, 1, g.z)) {
-      o.rouse(physics.position, this.world, 0.5);
-      this.say(o, 'Man down!');
+      o.rouse(from, this.world, 0.5);
+      this.world.say(o, 'Man down!');
     }
   }
 
-  private myShot(origin: THREE.Vector3, pellets: number[][]): void {
-    const loud = 32 * this.on.weapon.loudness;
+  private dropped(by: number, head: boolean): void {
+    const { hud } = this.on;
+    if (by !== (this.crew?.me ?? 0)) {
+      hud.feed([this.mates.find((m) => m.id === by)?.name ?? 'Partner', ' took a guard down']);
+      return;
+    }
+    this.kills++;
+    if (head) this.headshots++;
+    hud.hit(head, true);
+    hud.feed(['Guard down', head ? '  headshot' : ''], 'mine');
+  }
+
+  /** Someone fired: guards hear it, and duck when it goes past their heads. */
+  noise(origin: THREE.Vector3, pellets: number[][], loud: number): void {
+    if (this.phase === 'off' || this.guest) return;
     const [dx, dy, dz] = pellets[0];
     for (const g of this.guards) {
       if (!g.alive) continue;
@@ -255,6 +365,93 @@ export class Campaign {
       const along = head.x * dx + head.y * dy + head.z * dz;
       if (along > 1 && head.lengthSq() - along * along < 0.8 && this.nav.sees(origin.x, origin.y, origin.z, g.x, 1.4, g.z)) g.suppress(this.world);
     }
+  }
+
+  // --- Partners ------------------------------------------------------------
+
+  /** Word from another player on this mission. */
+  hear(from: number, m: CrewMessage): void {
+    if (!this.crew || this.phase === 'off') return;
+    if (this.crew.host) {
+      const mate = this.mates.find((q) => q.id === from);
+      if (!mate) return;
+      if (m.k === 'hit' && m.gun in GUN_DAMAGE && m.part in GUARD_SCALE) this.wound(m.g, m.part, m.gun, from, mate);
+      else if (m.k === 'used' && m.step === this.step && this.mission.objectives[this.step]?.kind === 'use') this.advance();
+      else if (m.k === 'aid' && this.aid[m.i]) this.aid[m.i].userData.out = true;
+      return;
+    }
+    if (m.k === 'fail') {
+      this.fail('Everyone is down');
+      return;
+    }
+    if (m.k === 'state') {
+      // Follow the host's clock; bodies are drawn a little behind it.
+      if (Math.abs(m.at - this.world.now) > 250) this.world.now = m.at;
+      this.seconds = m.seconds;
+      this.aid.forEach((a, i) => (a.userData.out ||= (m.aid & (1 << i)) !== 0));
+      for (const row of m.guards) if (this.mission.guards[row[0]]) this.guards[row[0]].mirror(row, m.at);
+      while (this.step < m.step && this.phase !== 'done') this.advance();
+      return;
+    }
+    const g = this.guards[m.k === 'shot' || m.k === 'say' || m.k === 'down' ? m.g : -1];
+    if (!g?.active) return;
+    if (m.k === 'shot') this.guardShot(g, new THREE.Vector3(...m.o), m.d.map((d) => new THREE.Vector3(...d)));
+    else if (m.k === 'say') this.say(g, String(m.line));
+    else if (m.k === 'down') {
+      g.hp = 0;
+      g.body.take({ ...g.body.state, alive: false, hp: 0 }, this.world.now);
+      g.body.fall(...m.from);
+      this.dropped(m.by, m.head);
+    }
+  }
+
+  /** A partner helped us up. */
+  up(hp: number, by: string): void {
+    if (this.phase !== 'down') return;
+    this.phase = 'play';
+    this.hp = hp;
+    this.on.hud.alive();
+    this.on.hud.banner(`${by} helped you up`, '', 1800);
+  }
+
+  private meet(): void {
+    const { crew } = this;
+    if (!crew) return;
+    this.mates = crew.mates();
+    const p = this.on.physics.position;
+    this.helping = this.mates.find((m) => !m.alive && Math.hypot(m.x - p.x, m.z - p.z) < REVIVE_RANGE) ?? null;
+    if (crew.host && this.phase === 'down' && !this.mates.some((m) => m.alive)) {
+      crew.send({ k: 'fail' });
+      this.fail('Everyone is down');
+    }
+  }
+
+  private fail(why: string): void {
+    if (this.phase === 'dead' || this.phase === 'done') return;
+    this.phase = 'dead';
+    this.diedAt ||= performance.now();
+    this.overAt = performance.now();
+    const { career } = this.on;
+    career.deaths++;
+    saveCareer(career);
+    const again = this.crew ? (this.crew.host ? 'Press X to start the mission again' : `${this.crew.hostName} can start the mission again`)
+      : this.saved ? `Press X to go on from "${this.mission.objectives[this.step].text}"` : 'Press X to try again';
+    this.on.hud.result({ title: 'Mission failed', career: null, notes: [why, `${this.kills} ${this.kills === 1 ? 'guard' : 'guards'} down in ${clock(this.seconds)}`, `${again}, Esc for the menu`] });
+  }
+
+  /** The player a guard deals with: the one he sees, else whoever is near, now and then another. */
+  private personFor(g: Guard, everyone: Person[]): Person {
+    const now = everyone.find((m) => m.id === g.target && m.alive);
+    if (now && (g.sees || Math.random() < 0.9)) return now;
+    let best = everyone[0];
+    let score = Infinity;
+    for (const m of everyone) {
+      if (!m.alive) continue;
+      const d = Math.hypot(m.x - g.x, m.z - g.z) * (0.6 + Math.random() * 0.8);
+      if (d < score) [best, score] = [m, d];
+    }
+    g.target = best.id;
+    return best;
   }
 
   private guardShot(g: Guard, origin: THREE.Vector3, directions: THREE.Vector3[]): void {
@@ -273,14 +470,25 @@ export class Campaign {
     audio.shot(spec.gun, body.stats.loudness, origin, ballistics.blocked(camera.position, origin));
     if (!damage) return;
     this.hp = Math.max(0, this.hp - damage);
-    this.hold = 0;
+    this.taken += damage;
+    this.crew?.vitals(this.hp);
+    // Shaken, not back to nothing.
+    this.hold *= 0.5;
     hud.hurt(Math.atan2(g.x - physics.position.x, -(g.z - physics.position.z)) + rig.getAimYaw(), this.hp);
     rig.addPositionJolt(0.03 * Math.sign(Math.random() - 0.5), -0.02);
     audio.impact('rubber', camera.position);
     if (this.hp > 0) return;
-    this.phase = 'dead';
-    this.diedAt = this.overAt = performance.now();
-    hud.result({ title: 'You were shot', career: null, notes: [`${GUNS[spec.gun].name}, ${Math.round(Math.hypot(g.x - physics.position.x, g.z - physics.position.z))} metres away`, `${this.kills} ${this.kills === 1 ? 'guard' : 'guards'} down in ${clock(this.seconds)}`, 'Press X to try again, Esc for the menu'] });
+    this.diedAt = performance.now();
+    if (this.mates.some((m) => m.alive)) {
+      this.phase = 'down';
+      this.crew?.vitals(0);
+      return;
+    }
+    if (this.guest) this.phase = 'down';
+    else {
+      this.crew?.send({ k: 'fail' });
+      this.fail(`${GUNS[spec.gun].name}, ${Math.round(Math.hypot(g.x - physics.position.x, g.z - physics.position.z))} metres away`);
+    }
   }
 
   /** What they call out, as captions: they tell you what they are about to do. */
@@ -301,38 +509,70 @@ export class Campaign {
     const p = physics.position;
     world.now += dt * 1000;
     const lean = rig.leanOffsetApplied;
-    world.me = {
-      x: p.x, z: p.z, headX: p.x + Math.cos(rig.viewYaw) * lean, headZ: p.z - Math.sin(rig.viewYaw) * lean, speed: physics.groundSpeed,
+    this.meet();
+    const self: Person = {
+      id: this.crew?.me ?? 0, x: p.x, z: p.z, headX: p.x + Math.cos(rig.viewYaw) * lean, headZ: p.z - Math.sin(rig.viewYaw) * lean, speed: physics.groundSpeed,
       alive: this.phase === 'play', lit: (weapon.hasLight && weapon.flashlightOn) || map.litAt(p.x, p.z),
     };
-    if (this.phase === 'play') {
+    const everyone: Person[] = [self, ...this.mates];
+    const { props } = map.breakables;
+    for (let i = 0; i < this.brokenSeen.length; i++) if (props[i].broken !== this.brokenSeen[i]) {
+      this.brokenSeen[i] = props[i].broken;
+      this.nav.refresh(this.propAt[i].x, this.propAt[i].z);
+    }
+    const fighting = this.phase === 'play' || this.phase === 'down';
+    if (fighting && !this.guest) {
       this.seconds += dt;
-      if (physics.justStepped) {
-        const carry = physics.sprinting ? 9 : 2.6;
-        for (const g of this.guards) if (g.alive && !g.alert && Math.hypot(g.x - p.x, g.z - p.z) < carry) g.hear(p, false, world);
+      if (physics.justStepped) this.footfall(p, physics.sprinting);
+      this.stepsIn -= dt;
+      if (this.stepsIn <= 0) {
+        this.stepsIn = 0.5;
+        for (const m of this.mates) if (m.alive && m.speed > 0.8) this.footfall(m, m.sprinting);
       }
     }
     for (const g of this.guards) {
       if (!g.active) continue;
-      g.think(dt, world);
+      if (!this.guest) {
+        world.me = this.personFor(g, everyone);
+        g.think(dt, world);
+      }
       const seen = (zoneMaskAt(g.x, g.z) & zoneMask) !== 0;
-      g.draw(dt, world.now, camera.position, seen);
+      g.draw(dt, world.now, camera.position, seen, this.guest);
       const run = g.body.speed > 3.2;
       if (g.body.stepped > (run ? 1.25 : 0.8)) {
         g.body.stepped = 0;
         if (g.alive) audio.footstep(map.getFloorSurface(g.x, g.z), run, g.body.root.position, ballistics.blocked(camera.position, this.tmp.set(g.x, 1, g.z)));
       }
     }
-    if (this.phase === 'play') this.progress(dt, using);
+    if (fighting) this.progress(dt, using);
+    if (this.crew?.host) this.report(dt);
     this.show(zoneMask);
     const o = this.mission.objectives[this.step];
     const goal = this.goal();
     const left = this.guards.filter((g) => g.alive).length;
+    const partners = this.mates.map((m) => m.alive ? `${m.name} ${Math.round(m.hp)} health` : `${m.name} is down, ${Math.round(Math.hypot(m.x - p.x, m.z - p.z))} m ${this.bearing(m)}`).join(', ');
+    if (this.phase === 'down') hud.banner('You are down', 'Your partner can help you up', 200);
     hud.mission({
+      partners,
       top: o?.text ?? 'Mission complete',
       sub: !o ? clock(this.seconds) : o.kind === 'clear' ? `${left} ${left === 1 ? 'guard' : 'guards'} left` : goal ? `${roomAt(goal.x, goal.z)}, ${Math.round(Math.hypot(goal.x - p.x, goal.z - p.z))} m ${this.bearing(goal)}` : '',
-      hp: this.hp, down: this.phase === 'dead', card: this.overAt > 0,
+      hp: this.hp, down: !this.alive, card: this.overAt > 0,
     });
+  }
+
+  /** Steps carry a short way, running much further. */
+  private footfall(at: Spot, running: boolean): void {
+    const carry = running ? 9 : 2.6;
+    for (const g of this.guards) if (g.alive && !g.alert && Math.hypot(g.x - at.x, g.z - at.z) < carry) g.hear(at, false, this.world);
+  }
+
+  /** Host: the state of things, for the partners. */
+  private report(dt: number): void {
+    this.sendIn -= dt;
+    if (this.sendIn > 0) return;
+    this.sendIn = 1 / CREW_RATE;
+    const guards = this.guards.flatMap((g, i) => (g.active ? [g.row(i)] : []));
+    this.crew!.send({ k: 'state', at: Math.round(this.world.now), step: this.step, seconds: Math.round(this.seconds * 10) / 10, aid: this.aid.reduce((n, a, i) => n | (a.userData.out ? 1 << i : 0), 0), guards });
   }
 
   private goal(): Spot | null {
@@ -353,39 +593,80 @@ export class Campaign {
     const o = this.mission.objectives[this.step];
     const goal = this.goal();
     this.near = !!goal && Math.hypot(goal.x - p.x, goal.z - p.z) < REACH;
-    let done = false;
-    if (o.kind === 'use') {
-      this.hold = using && this.near ? this.hold + dt : 0;
-      done = this.hold >= o.seconds;
-      if (done && o.item === 'tracker') {
-        const t = this.trackers.find((q) => !q.userData.set)!;
-        t.userData.set = true;
-        t.position.set(o.at[0] + EAST, o.at[1] + 0.02, o.at[2]);
+    const awake = this.phase === 'play';
+    if (awake && this.helping) {
+      this.hold = using ? this.hold + dt : 0;
+      if (this.hold >= REVIVE_SECONDS) {
+        this.crew!.revive(this.helping.id);
+        this.hold = 0;
       }
-    } else if (o.kind === 'leave') done = this.near;
-    else {
+    } else if (o.kind === 'use') {
+      // Letting go loses the work slowly, so an interruption does not cost all of it.
+      this.hold = awake && using && this.near ? this.hold + dt : this.near ? Math.max(0, this.hold - dt * 0.5) : 0;
+    } else this.hold = 0;
+    if (awake) for (const [i, a] of this.aid.entries()) {
+      if (a.userData.out || this.hp >= 100 || Math.hypot(a.position.x - p.x, a.position.z - p.z) > 0.9) continue;
+      a.userData.out = true;
+      this.hp = Math.min(100, this.hp + 60);
+      this.crew?.vitals(this.hp);
+      if (this.guest) this.crew!.send({ k: 'aid', i });
+      audio.uiClick();
+      hud.feed(['First aid', '  +60 health'], 'mine');
+    }
+    const used = o.kind === 'use' && !this.helping && this.hold >= o.seconds;
+    if (this.guest) {
+      if (!used) return;
+      // The host decides; until its answer comes the bar stays full.
+      this.hold = 0;
+      this.crew!.send({ k: 'used', step: this.step });
+      return;
+    }
+    let done = used;
+    if (o.kind === 'leave') done = this.near && awake && this.mates.every((m) => m.alive && Math.hypot(goal!.x - m.x, goal!.z - m.z) < REACH + 1.5);
+    else if (o.kind === 'clear') {
       const left = this.guards.filter((g) => g.alive);
       done = !left.length;
       // The last few come looking, so nobody combs the building for one man.
       this.quietFor = left.some((g) => g.sees) ? 0 : this.quietFor + dt;
+      // Clearing a whole building is long: every few guards, a quiet moment is kept.
+      if (!this.crew && this.quietFor > 1.5 && this.kills >= (this.saved?.kills ?? 0) + 4) {
+        this.save();
+        hud.feed(['Progress saved'], 'mine');
+      }
       if (left.length <= 3 && this.quietFor > 12) {
         this.quietFor = 0;
         for (const g of left) g.rouse(p, this.world, 0.5);
       }
     }
-    for (const a of this.aid) {
-      if (a.userData.out || this.hp >= 100 || Math.hypot(a.position.x - p.x, a.position.z - p.z) > 0.9) continue;
-      a.userData.out = true;
-      this.hp = Math.min(100, this.hp + 60);
-      audio.uiClick();
-      hud.feed(['First aid', '  +60 health'], 'mine');
+    if (done) this.advance();
+  }
+
+  /** Alone, a retry starts from here. */
+  private save(): void {
+    if (this.crew) return;
+    const { physics: { position: p }, rig } = this.on;
+    this.saved = {
+      step: this.step, seconds: this.seconds, kills: this.kills, headshots: this.headshots,
+      dead: this.guards.map((g, i) => (g.active && g.hp <= 0) || !!this.saved?.dead[i]), aid: this.aid.map((a) => a.userData.out === true), at: { x: p.x, z: p.z }, yaw: rig.viewYaw,
+    };
+  }
+
+  /** The current objective is done. */
+  private advance(): void {
+    const { physics: { position: p }, audio, hud } = this.on;
+    const o = this.mission.objectives[this.step];
+    if (o?.kind === 'use' && o.item === 'tracker') {
+      const t = this.trackers.find((q) => !q.userData.set);
+      if (t) {
+        t.userData.set = true;
+        t.position.set(o.at[0] + EAST, o.at[1] + 0.02, o.at[2]);
+      }
     }
-    if (!done) return;
     this.step++;
     this.hold = 0;
     this.near = false;
     audio.resetBeep();
-    this.mission.guards.forEach((spec, i) => {
+    if (!this.guest) this.mission.guards.forEach((spec, i) => {
       const g = this.guards[i];
       if (spec.after !== this.step || g.active) return;
       g.active = true;
@@ -393,16 +674,29 @@ export class Campaign {
     });
     const next = this.mission.objectives[this.step];
     if (next) {
-      hud.banner(next.text, '', 3200);
+      this.save();
+      hud.banner(next.text, this.crew ? '' : 'Progress saved', 3200);
       return;
+    }
+    // A last picture, so the partners finish too.
+    if (this.crew?.host) {
+      this.sendIn = 0;
+      this.report(0);
     }
     this.phase = 'done';
     this.overAt = performance.now();
+    const par = parFor(this.mission);
+    const goals: [boolean, string][] = [[this.seconds <= par, `under ${clock(par)}`], [this.retries === 0, 'no retries'], [this.taken < 60, 'under 60 damage taken']];
+    const rating = Math.max(1, goals.filter(([ok]) => ok).length);
     const best = this.on.career.missions[this.mission.id];
-    const result = finishMission(this.on.career, this.mission.id, this.seconds, this.mission.reward, this.kills, this.headshots);
+    const result = finishMission(this.on.career, this.mission.id, this.seconds, this.mission.reward, this.kills, this.headshots, rating);
     saveCareer(this.on.career);
+    const missed = goals.filter(([ok]) => !ok).map(([, text]) => text);
     const more = MISSIONS[MISSIONS.indexOf(this.mission) + 1];
-    hud.result({ title: this.mission.name, career: result, notes: [`Time ${clock(this.seconds)}${best ? `, best ${clock(Math.min(best, this.seconds))}` : ''}`, `Press X for ${more ? more.name : 'the first mission again'}, Esc for the menu`] });
+    const go = this.crew && !this.crew.host ? `${this.crew.hostName} can start the next mission` : `Press X for ${more ? more.name : 'the first mission again'}`;
+    hud.result({ title: this.mission.name, career: result, notes: [
+      `Rating ${rating} of 3${missed.length ? `, missed: ${missed.join(', ')}` : ', clean work'}`,
+      `Time ${clock(this.seconds)}${best ? `, best ${clock(Math.min(best, this.seconds))}` : ''}`, `${go}, Esc for the menu`] });
   }
 
   private show(zoneMask: number): void {
@@ -416,6 +710,10 @@ export class Campaign {
     for (const a of this.aid) a.visible = !a.userData.out && seen(a);
   }
 }
+
+/** The time that earns the best rating. */
+export const parFor = (m: Mission): number => 45 + 40 * m.objectives.length + 11 * m.guards.length;
+const short = (v: THREE.Vector3): Vec3 => [v.x, v.y, v.z].map((n) => Math.round(n * 1e4) / 1e4) as Vec3;
 
 export const clock = (s: number): string => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 

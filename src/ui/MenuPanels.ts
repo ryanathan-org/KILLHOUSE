@@ -1,4 +1,4 @@
-import { clock } from '../campaign/Campaign';
+import { clock, parFor } from '../campaign/Campaign';
 import { MISSIONS, type Mission } from '../campaign/missions';
 import { GUN_ORDER, GUNS } from '../guns/catalog';
 import { MAX_LEVEL, rankFor, UNLOCK_LEVEL, type Career } from '../net/career';
@@ -47,8 +47,8 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
   const status = make('p', { className: 'menu-status' });
   status.setAttribute('role', 'status');
   const skins = choice(SKINS.map((s) => [s, SKIN_NAME[s]] as const), player.skin, (s) => (player.skin = s));
-  const rules: Rules = { mode: 'duel', friendly: false };
-  const modes = choice([['duel', '1v1'], ['free', 'Free for all']] as const, rules.mode, (m) => (rules.mode = m));
+  const rules: Rules = { mode: 'duel', friendly: false, mission: 0 };
+  const modes = choice([['duel', '1v1'], ['free', 'Free for all'], ['career', 'Career together']] as const, rules.mode, (m) => (rules.mode = m));
   const friendly = choice([['off', 'Off'], ['on', 'On']] as const, 'off', (v) => (rules.friendly = v === 'on'));
   const go = async (room: string, open = false): Promise<void> => {
     if (!CODE_PATTERN.test(room)) {
@@ -95,25 +95,25 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
     ]),
     make('div', { className: 'menu-field' }, 'Join a friend', form),
     status,
-    make('p', { className: 'menu-note', textContent: 'You both start in the training range; friendly fire lets you shoot each other there. The computer by the exit door starts the match and changes these settings. Matches have no limit.' }),
+    make('p', { className: 'menu-note', textContent: 'You both start in the training range; friendly fire lets you shoot each other there. The computer by the exit door starts the match and changes these settings: C for the mode, V for friendly fire or, in career, the mission. On a mission, hold X beside a partner who is down to help them up.' }),
   );
   (invited || player.name ? (invited && !player.name ? name : code) : name).focus();
 }
 
-export function campaignPage(host: HTMLElement, c: Career, play: (m: Mission) => void, back: () => void): void {
+export function campaignPage(host: HTMLElement, c: Career, gun: string, play: (m: Mission) => void, back: () => void): void {
   const rows = MISSIONS.map((m, i) => {
     const open = i === 0 || MISSIONS[i - 1].id in c.missions;
     const best = c.missions[m.id];
     const go = make('button', { type: 'button', className: 'overlay-gunsmith', textContent: best ? 'Play again' : 'Start', disabled: !open });
     go.addEventListener('click', () => play(m));
     return make('li', { className: open ? '' : 'is-shut' },
-      make('div', {}, make('b', { textContent: `${i + 1}. ${m.name}` }), make('span', { textContent: open ? (best ? `Best time ${clock(best)}` : `${m.reward} experience`) : `Finish ${MISSIONS[i - 1].name} first` })),
+      make('div', {}, make('b', { textContent: `${i + 1}. ${m.name}` }), make('span', { textContent: open ? (best ? `Rating ${c.ratings[m.id] ?? 1} of 3, best time ${clock(best)} (aim for ${clock(parFor(m))})` : `${m.reward} experience`) : `Finish ${MISSIONS[i - 1].name} first` })),
       make('p', { textContent: m.brief }), go);
   });
   host.replaceChildren(
     backButton(back),
     make('ul', { className: 'mission-list' }, ...rows),
-    make('p', { className: 'menu-note', textContent: 'You take the gun in your hands and the G17. Guards hear shots and running, and they lose you in the dark: shoot out a lamp, switch off your light with F.' }),
+    make('p', { className: 'menu-note', textContent: `You take the ${gun}${gun === 'G17' ? '' : ' and the G17'}; press G in the range to change guns first. Progress is saved after every objective. Guards hear shots and running, and they lose you in the dark: shoot out a lamp, switch off your light with F.` }),
   );
 }
 

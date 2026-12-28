@@ -34,6 +34,8 @@ export interface Career {
   headshots: number;
   /** Campaign missions done, with the best time in seconds. */
   missions: Record<string, number>;
+  /** Best rating of each mission done, 1 to 3. */
+  ratings: Record<string, number>;
   /** Newest first. */
   history: MatchRecord[];
 }
@@ -57,13 +59,15 @@ export const isUnlocked = (c: Career, gun: GunId): boolean => rankFor(c.xp).leve
 
 const count = (v: unknown): number => (typeof v === 'number' && v > 0 && Number.isFinite(v) ? Math.floor(v) : 0);
 
+const counts = (v: unknown): Record<string, number> => Object.fromEntries(Object.entries(v && typeof v === 'object' ? v : {}).filter(([, n]) => count(n) > 0).map(([id, n]) => [id, count(n)]));
+
 /** Read a save field by field, so one damaged value never loses the rest. */
 export function cleanCareer(raw: unknown): Career {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const history = (Array.isArray(r.history) ? r.history : []).filter((m): m is Record<string, unknown> => !!m && typeof m === 'object').slice(0, HISTORY);
   return {
     xp: count(r.xp), matches: count(r.matches), wins: count(r.wins), kills: count(r.kills), deaths: count(r.deaths), headshots: count(r.headshots),
-    missions: Object.fromEntries(Object.entries(r.missions && typeof r.missions === 'object' ? r.missions : {}).filter(([, s]) => count(s) > 0).map(([id, s]) => [id, count(s)])),
+    missions: counts(r.missions), ratings: counts(r.ratings),
     history: history.map((m) => ({ date: typeof m.date === 'string' ? m.date : '', place: count(m.place), players: count(m.players), kills: count(m.kills), deaths: count(m.deaths), xp: count(m.xp) })),
   };
 }
@@ -92,16 +96,21 @@ export interface MatchResult {
   unlocked: GunId[];
 }
 
-/** A finished campaign mission. Doing one again pays a third of its reward. */
-export function finishMission(c: Career, id: string, seconds: number, reward: number, kills: number, headshots: number): MatchResult {
+/** A finished campaign mission. Doing one again pays about a third. */
+export function finishMission(c: Career, id: string, seconds: number, reward: number, kills: number, headshots: number, rating = 1): MatchResult {
   const again = id in c.missions;
+  const better = Math.max(0, rating - (c.ratings[id] ?? 1));
   return pay(c, ([
     ['Mission complete', again ? Math.round(reward / 3) : reward],
-    [`${kills} ${kills === 1 ? 'guard' : 'guards'} down`, kills * 25],
-    [`${headshots} ${headshots === 1 ? 'headshot' : 'headshots'}`, headshots * 15],
+    [`${kills} ${kills === 1 ? 'guard' : 'guards'} down`, kills * (again ? 8 : 25)],
+    [`${headshots} ${headshots === 1 ? 'headshot' : 'headshots'}`, headshots * (again ? 5 : 15)],
+    ['Rating bonus', better * 100],
   ] as [string, number][]).filter(([, xp]) => xp), () => {
     const time = Math.max(1, Math.round(seconds));
     c.missions[id] = again ? Math.min(c.missions[id], time) : time;
+    c.ratings[id] = Math.max(c.ratings[id] ?? 0, rating);
+    c.kills += kills;
+    c.headshots += headshots;
   });
 }
 

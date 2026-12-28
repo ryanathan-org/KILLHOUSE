@@ -144,11 +144,11 @@ export class NetHud {
   }
 
   /** The campaign's screen: objective, health and the end card. */
-  mission(f: { top: string; sub: string; hp: number; down: boolean; card: boolean }): void {
+  mission(f: { top: string; sub: string; partners: string; hp: number; down: boolean; card: boolean }): void {
     this.root.hidden = false;
     this.root.classList.add('is-mission');
     this.text('.net-top b', f.top);
-    this.text('.net-top span', f.sub);
+    this.text('.net-top span', [f.sub, f.partners].filter(Boolean).join('  /  '));
     this.q('.net-hp').hidden = false;
     this.health(f.hp, f.down);
     if (f.card || performance.now() > this.bannerUntil) this.q('.net-banner').classList.remove('is-on');

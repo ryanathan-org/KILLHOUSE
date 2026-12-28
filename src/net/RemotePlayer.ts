@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { buildGun, fitPistol, type GunAsset } from '../guns';
-import type { GunId } from '../guns/catalog';
+import { GUNS, type GunId } from '../guns/catalog';
 import type { PistolAsset } from '../weapon/ProceduralPistol';
 import { ARM_GRIP_WRIST_R, clonePistol } from '../weapon/ProceduralPistol';
 import type { Body, Pose } from '../world/Body';
@@ -26,6 +26,10 @@ export class RemotePlayer {
   speed = 0;
   /** 0 standing, 1 down behind something. Only the campaign's guards do this. */
   crouch = 0;
+  /** Nothing to shoot at: the gun hangs low, the body stands easy. */
+  calm = false;
+  /** Where the head looks, off the body. */
+  glance = 0;
 
   private readonly past: Snapshot[] = [];
   private readonly holder = new THREE.Group();
@@ -38,6 +42,21 @@ export class RemotePlayer {
   private sprint = 0;
   private reload = 0;
   private down = 0;
+  private ease = 0;
+  private look2 = 0;
+  /** Fades after a bullet lands; the push is in the body's own frame. */
+  private stagger = 0;
+  private readonly push = new THREE.Vector3();
+  private clock = 0;
+  private reloadFor = 0;
+  /** Dying: how far the body turns so that it lands on its back or front, and where the gun lets go. */
+  private spin = 0;
+  private face = -1;
+  private readonly dropAt = new THREE.Vector3();
+  private readonly dropTurn = new THREE.Quaternion();
+  private dropFor = -1;
+  private readonly butt = new THREE.Vector3();
+  private readonly spare = new THREE.Vector3();
   private kick = 0;
   private lean = 0;
   /** Where the legs face, off the body, and the yaw the feet stand at. */
@@ -45,7 +64,6 @@ export class RemotePlayer {
   private planted = 0;
   private stepping = 1;
   private readonly footTilt = new THREE.Quaternion();
-  private readonly fallAxis = new THREE.Vector3(1, 0, 0);
   private readonly velocity = new THREE.Vector3();
   private readonly tmp = new THREE.Vector3();
   private readonly look = new THREE.Vector3();
@@ -79,20 +97,26 @@ export class RemotePlayer {
   take(state: PlayerState, at: number): void {
     const jumped = Math.hypot(state.p[0] - this.state.p[0], state.p[2] - this.state.p[2]) > 2;
     if (jumped || (state.alive && !this.state.alive)) this.past.length = 0;
+    if (state.alive && this.state.alive && state.hp < this.state.hp) this.hurt(this.root.position.x - Math.sin(state.yaw), this.root.position.z - Math.cos(state.yaw));
+    if (state.alive) this.spin = 0;
     this.state = state;
     this.past.push({ at, x: state.p[0], z: state.p[2], yaw: state.yaw, pitch: state.pitch, lean: state.lean });
     if (this.past.length > 30) this.past.shift();
     if (this.gun?.id !== state.gun) this.carry(state.gun);
   }
 
-  /** Falls away from whoever shot them. */
+  /** Knocked away from a hit; they stumble and catch themselves. */
+  hurt(fromX: number, fromZ: number): void {
+    this.stagger = 1;
+    this.push.set(this.root.position.x - fromX, 0, this.root.position.z - fromZ).normalize().applyAxisAngle(this.up.set(0, 1, 0), -(this.state.yaw + Math.PI));
+  }
+
+  /** Falls away from whoever shot them, turning so that they land on their front or back. */
   fall(fromX: number, fromZ: number): void {
-    const x = this.root.position.x - fromX;
-    const z = this.root.position.z - fromZ;
-    const yaw = -this.root.rotation.y;
-    // Into the body's own frame, which turns with it.
-    this.fallAxis.set(z, 0, -x).applyAxisAngle(this.up.set(0, 1, 0), yaw).normalize();
-    if (!this.fallAxis.lengthSq()) this.fallAxis.set(-1, 0, 0);
+    this.hurt(fromX, fromZ);
+    const side = Math.atan2(this.push.x, this.push.z);
+    this.face = Math.abs(side) < Math.PI / 2 ? 1 : -1;
+    this.spin = this.face > 0 ? side : turnTo(0, side - Math.PI, 1);
   }
 
   fired(): void {
@@ -124,7 +148,12 @@ export class RemotePlayer {
     this.sprint = ease(this.sprint, flags & FLAG.sprint ? 1 : 0, 9);
     this.reload = ease(this.reload, flags & FLAG.reload ? 1 : 0, 9);
     this.kick = ease(this.kick, 0, 18);
-    this.down = alive ? 0 : Math.min(1, this.down + dt / 0.55);
+    this.down = alive ? 0 : Math.min(1, this.down + dt / 0.85);
+    this.ease = ease(this.ease, this.calm && alive ? 1 : 0, this.calm ? 3 : 9);
+    this.look2 = ease(this.look2, this.glance, 3.5);
+    this.stagger = ease(this.stagger, 0, 4.5);
+    this.clock += dt;
+    this.reloadFor = flags & FLAG.reload ? this.reloadFor + dt : 0;
     this.root.visible = zoneVisible;
     this.glow.visible = alive && (flags & FLAG.light) !== 0;
     const distance = camera.distanceTo(position);
@@ -136,10 +165,12 @@ export class RemotePlayer {
     if (!zoneVisible) return;
 
     // The model faces +Z, the game's yaw 0 looks down -Z.
-    this.root.quaternion.setFromAxisAngle(this.up.set(0, 1, 0), yaw + Math.PI);
+    // Knees first, then over.
+    const over = THREE.MathUtils.smoothstep(this.down, 0.12, 1) ** 1.6;
+    this.root.quaternion.setFromAxisAngle(this.up.set(0, 1, 0), yaw + Math.PI + this.spin * Math.min(1, over * 1.6));
     if (this.down) {
-      const fallen = this.down * this.down * (Math.PI / 2 - 0.07);
-      this.root.quaternion.multiply(this.quat.setFromAxisAngle(this.fallAxis, fallen));
+      const fallen = over * (Math.PI / 2 - 0.05);
+      this.root.quaternion.multiply(this.quat.setFromAxisAngle(this.up.set(this.face, 0, 0), fallen));
       position.y = Math.sin(fallen) * 0.13;
     }
     this.stand(dt, yaw, pitch);
@@ -150,7 +181,8 @@ export class RemotePlayer {
     const { body } = this;
     const { hips, turn, reach } = body.pose;
     const long = this.gun!.long;
-    const { sprint, aim, reload } = this;
+    const { sprint, aim, reload, down, stagger, push } = this;
+    const rest = this.ease;
     // Movement in the body's own frame: +Z ahead, +X its left.
     const v = this.tmp.copy(this.velocity).applyAxisAngle(this.up.set(0, 1, 0), -(yaw + Math.PI));
     const go = Math.min(1, this.speed / 1.2);
@@ -198,8 +230,8 @@ export class RemotePlayer {
       tilt *= go;
       lift = lift * go + (this.stepping < 1 ? 0.06 * Math.max(0, Math.sin(Math.PI * (this.stepping * 2 - (s > 0 ? 0 : 1)))) : 0);
       // Left foot ahead in a shooting stance.
-      const ahead = (s > 0 ? 0.13 : -0.12) * (1 - go);
-      const toe = feet + s * 0.16 * (1 - 0.7 * go) - (long && s < 0 ? 0.3 * (1 - go) : 0);
+      const ahead = (s > 0 ? 0.13 : -0.12) * (1 - go) * (1 - 0.7 * rest);
+      const toe = feet + s * 0.16 * (1 - 0.7 * go) - (long && s < 0 ? 0.3 * (1 - go) * (1 - 0.6 * rest) : 0);
       foot.at.copy(body.joint(`foot${side}`));
       foot.at.x = Math.cos(feet) * s * wide + Math.sin(feet) * ahead + Math.sin(travel) * along * go;
       foot.at.z = -Math.sin(feet) * s * wide + Math.cos(feet) * ahead + Math.cos(travel) * along * go;
@@ -210,41 +242,108 @@ export class RemotePlayer {
     // Highest as a leg passes under the body, and over that leg.
     const pass = (this.stride - ground / 2) * Math.PI * 2;
     const { lean } = this;
-    hips.set(0.02 * Math.cos(pass) * go - lean * 0.3, -0.035 - 0.02 * go - 0.02 * sprint + 0.018 * Math.cos(pass * 2) * go - 0.05 * Math.abs(lean) - 0.42 * this.crouch, 0);
-    const blade = long ? -0.5 : -0.12;
-    const stoop = 0.07 + 0.16 * sprint;
+    const breath = Math.sin(this.clock * 1.7 + this.state.id) * (1 - sprint);
+    // Dying knees give way, and stay a little bent.
+    const buckle = down ? 0.34 * Math.sin(Math.PI * Math.min(1, down * 1.25)) + 0.05 * down : 0;
+    hips.set(
+      0.02 * Math.cos(pass) * go - lean * 0.3 + push.x * 0.07 * stagger,
+      -0.035 + 0.02 * rest - 0.02 * go - 0.02 * sprint + 0.018 * Math.cos(pass * 2) * go - 0.05 * Math.abs(lean) - 0.42 * this.crouch - 0.05 * stagger - buckle,
+      push.z * 0.07 * stagger,
+    );
+    const blade = (long ? -0.5 : -0.12) * (1 - 0.6 * rest);
+    const stoop = 0.07 - 0.05 * rest + 0.16 * sprint + 0.012 * breath;
+    // Cheek down on the stock when aiming a long gun.
+    const cheek = long ? aim * (1 - sprint) * (1 - reload) * (1 - rest) : 0;
     // The pelvis goes with the legs, the chest stays with the gun. Peeking bends the trunk sideways.
     const pelvis = feet * 0.55 + 0.1 * Math.sin(pass) * go;
-    const bend = lean * 0.62;
+    const bend = lean * 0.62 - push.x * 0.3 * stagger;
+    const jerk = push.z * 0.35 * stagger;
     turn.hips.set(0, blade * 0.5 + pelvis, 0.02 * Math.cos(pass) * go);
-    turn.spine.set(stoop * 0.5 - pitch * 0.25, blade * 0.25 - pelvis * 0.6, bend);
-    turn.chest.set(stoop * 0.5 - pitch * 0.25, blade * 0.25 - pelvis * 0.4, bend);
-    turn.neck.set(0, -blade * 0.4, 0);
-    turn.head.set(-stoop - pitch * 0.4 + 0.1 * aim, -blade * 0.6, (long ? 0.1 * aim : 0) - bend * 0.8);
+    turn.spine.set(stoop * 0.5 - pitch * 0.25 + 0.05 * cheek + jerk * 0.5, blade * 0.25 - pelvis * 0.6, bend);
+    turn.chest.set(stoop * 0.5 - pitch * 0.25 + 0.05 * cheek + jerk * 0.5, blade * 0.25 - pelvis * 0.4 + push.x * 0.25 * stagger, bend);
+    const see = this.look2 * (1 - down);
+    turn.neck.set(0.2 * cheek - jerk * 0.5 + 0.35 * down, -blade * 0.4 + see * 0.4, 0.1 * cheek);
+    turn.head.set(-stoop - pitch * 0.4 - 0.12 * cheek + (long ? 0 : 0.1 * aim) - 0.25 * down, -blade * 0.6 + see * 0.6 + 0.6 * down * (this.state.id % 2 ? 1 : -1), 0.16 * cheek - bend * 0.8);
     turn.braid.set(-0.2 * go, 0, 0.05 * Math.sin(pass));
     turn.braid2.set(-0.15 * go, 0, 0.08 * Math.sin(pass - 0.6));
+    body.bend();
 
-    // Gun: along the view, sights at the eye when aiming, across the chest at a run.
-    const dir = this.look.set(0.75 * sprint, Math.sin(pitch) * (1 - sprint) - 0.55 * sprint - 0.35 * reload, Math.cos(pitch) * (1 - 0.3 * sprint)).normalize();
-    const eye = this.tmp.copy(body.joint('head')).add(hips);
-    eye.x -= (long ? 0.05 : 0.02) + lean * 0.7;
-    eye.y += 0.07 + pitch * 0.02;
-    eye.z += 0.07;
+    // Gun: along the view when it matters, muzzle to the ground at ease, across the chest at a run.
     const { holder, gun } = this;
-    holder.up.set(-lean * 0.6, 1, 0).normalize();
+    const dir = this.look.set(0, Math.sin(pitch), Math.cos(pitch));
+    dir.lerp(this.tmp.set(long ? 0.5 : 0.12, -0.8, 0.62), rest * (1 - sprint));
+    dir.lerp(this.tmp.set(0.75, -0.55, 0.6), sprint);
+    dir.lerp(this.tmp.set(0.18, long ? 0.12 : 0.3, 1), reload * 0.8);
+    dir.y += 0.012 * breath - 0.3 * stagger;
+    dir.x += 0.25 * push.x * stagger;
+    dir.normalize();
+    holder.up.set(-lean * 0.6 - (long ? 0.35 : 0.2) * reload, 1, 0).normalize();
     // Object3D.lookAt points +Z; the gun looks down -Z.
     holder.quaternion.setFromRotationMatrix(LOOK.lookAt(ORIGIN, dir, holder.up));
-    const low = gun!.sightY + 0.1 * (1 - aim) + 0.1 * sprint + 0.05 * reload;
-    holder.position.copy(eye).addScaledVector(dir, (long ? 0.27 : 0.43) - 0.05 * this.kick - 0.08 * sprint);
-    holder.position.addScaledVector(this.up.set(0, 1, 0).applyQuaternion(holder.quaternion), -low);
+    if (long) {
+      // The stock sits in the pocket of the shoulder, wherever the body has put that.
+      const pocket = body.posed('armR', this.tmp).add(this.up.set(0.075, 0.035 + 0.03 * cheek - 0.07 * rest - 0.05 * reload - 0.05 * sprint, 0.1).applyQuaternion(body.facing('chest')));
+      pocket.addScaledVector(dir, -0.035 * this.kick);
+      holder.position.copy(this.up.copy(this.butt).negate().applyQuaternion(holder.quaternion)).add(pocket);
+    } else {
+      const eye = body.posed('head', this.tmp);
+      eye.x -= 0.02 + lean * 0.35;
+      eye.y += 0.07 - gun!.sightY - 0.1 * (1 - aim) - 0.24 * rest - 0.1 * sprint - 0.08 * reload;
+      eye.z += 0.07;
+      holder.position.copy(eye).addScaledVector(dir, 0.43 - 0.05 * this.kick - 0.08 * sprint - 0.12 * rest - 0.1 * reload);
+    }
 
-    this.hand(reach.armR, ARM_GRIP_WRIST_R, 0, -0.03, 0.02, -0.75, RIGHT_FINGERS);
-    const s = gun!.support;
-    this.up.copy(s);
-    if (reload > 0.02) this.up.lerp(gun!.magHand, reload * (0.75 + 0.25 * Math.sin(performance.now() / 160)));
+    this.hand(reach.armR, ARM_GRIP_WRIST_R, 0, -0.03, 0.02, -0.55, RIGHT_FINGERS);
     // Open hands cannot curl, so the fingers cross under the guard and up its far side.
-    this.hand(reach.armL, this.up, long ? 0.05 : 0.02, long ? -0.012 : -0.02, long ? 0.06 : 0.085, 0.75, long ? CRADLE : LEFT_FINGERS);
-    body.apply();
+    this.hand(reach.armL, gun!.support, long ? 0.05 : 0.02, long ? -0.012 : -0.02, long ? 0.06 : 0.085, 0.45, long ? CRADLE : LEFT_FINGERS);
+    this.refill(reload);
+    if (down) this.letGo(dt, yaw);
+    else this.dropFor = -1;
+    body.reachOut();
+  }
+
+  /** The support hand's trip to the belt and back while reloading. */
+  private refill(reload: number): void {
+    const gun = this.gun!;
+    const { reloadStyle } = GUNS[gun.id];
+    const one = reloadStyle === 'shell';
+    const u = one ? (this.reloadFor / 0.62) % 1 : Math.min(1, this.reloadFor / Math.max(1, gun.stats.reload));
+    // Off the gun, down to the belt, up with the new one, then home.
+    const smooth = THREE.MathUtils.smoothstep;
+    const off = one ? 1 : smooth(u, 0.05, 0.22) * (1 - smooth(u, 0.8, 0.95));
+    const belt = one ? 0.5 + 0.5 * Math.cos(u * Math.PI * 2) : smooth(u, 0.28, 0.48) * (1 - smooth(u, 0.52, 0.74));
+    if (reloadStyle === 'mag' || reloadStyle === 'swap') gun.magazine.visible = !reload || u < 0.3 || u > 0.7;
+    if (reload < 0.02) return;
+    const { armL } = this.body.pose.reach;
+    const well = this.spare.copy(gun.magHand).applyQuaternion(this.holder.quaternion).add(this.holder.position);
+    this.body.posed('hips', this.tmp).add(this.up.set(0.13, 0.12, 0.17));
+    well.lerp(this.tmp, belt);
+    armL.at.lerp(well, off * Math.min(1, reload * 1.5));
+    armL.point!.lerp(this.up.set(-0.35, 0.2 - 1.1 * belt, 0.6), off).normalize();
+  }
+
+  /** Dead hands: the gun drops to the floor beside them and the arms go where they fall. */
+  private letGo(dt: number, yaw: number): void {
+    const { holder, root } = this;
+    if (this.dropFor < 0) {
+      this.dropFor = 0;
+      root.updateMatrixWorld();
+      this.dropAt.copy(holder.position).applyMatrix4(root.matrixWorld);
+      this.dropTurn.setFromAxisAngle(this.up.set(0, 1, 0), yaw + this.state.id).multiply(this.quat.setFromAxisAngle(this.up.set(0, 0, 1), Math.PI / 2));
+    }
+    this.dropFor += dt;
+    const t = Math.max(0, this.dropFor - 0.12);
+    const y = Math.max(0.05, this.dropAt.y - 4.9 * t * t);
+    const back = this.quat.copy(root.quaternion).invert();
+    holder.position.set(this.dropAt.x, y, this.dropAt.z).sub(root.position).applyQuaternion(back);
+    holder.quaternion.slerp(back.multiply(this.dropTurn), Math.min(1, t * 3));
+    const limp = THREE.MathUtils.smoothstep(this.down, 0.1, 0.7);
+    const { armL, armR } = this.body.pose.reach;
+    for (const [arm, x, up] of [[armL, 0.5, 1.25], [armR, -0.42, 0.98]] as const) {
+      arm.at.lerp(this.tmp.set(x, up, 0.03), limp);
+      arm.bend.lerp(this.tmp.set(Math.sign(x), -0.4, 0), limp);
+      arm.point!.lerp(this.tmp.set(Math.sign(x) * 0.7, up > 1.1 ? 0.6 : -0.7, 0.1), limp).normalize();
+    }
   }
 
   private hand(reach: Pose['reach']['armL'], at: THREE.Vector3, x: number, y: number, z: number, elbow: number, fingers: THREE.Vector3): void {
@@ -266,6 +365,7 @@ export class RemotePlayer {
     gun.root.visible = true;
     this.gun = gun;
     this.holder.add(gun.root);
+    if (gun.long) this.butt.copy(buttOf(gun));
     gun.root.updateMatrix();
     this.glow.position.copy(gun.flashlightLens.position).applyMatrix4(gun.root.matrix);
     this.glow.position.z -= 0.03;
@@ -282,6 +382,37 @@ export class RemotePlayer {
     });
     for (const h of this.body.hits) h.geometry.dispose();
   }
+}
+
+const butts = new Map<GunId, THREE.Vector3>();
+/** Middle of the butt plate, in metres in the frame of whatever holds the gun. */
+function buttOf(gun: GunAsset): THREE.Vector3 {
+  let butt = butts.get(gun.id);
+  if (butt) return butt;
+  gun.root.updateWorldMatrix(true, true);
+  const home = gun.root.parent!.matrixWorld.clone().invert();
+  const p = new THREE.Vector3();
+  const each = (see: () => void): void => gun.root.traverse((o) => {
+    if (!(o instanceof THREE.Mesh)) return;
+    const at = o.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const m = home.clone().multiply(o.matrixWorld);
+    for (let i = 0; i < at.count; i += 3) {
+      p.fromBufferAttribute(at, i).applyMatrix4(m);
+      see();
+    }
+  });
+  let end = -Infinity;
+  each(() => (end = Math.max(end, p.z)));
+  let sum = 0;
+  let count = 0;
+  each(() => {
+    if (p.z < end - 0.02) return;
+    sum += p.y;
+    count++;
+  });
+  butt = new THREE.Vector3(0, sum / count, end);
+  butts.set(gun.id, butt);
+  return butt;
 }
 
 const LOOK = new THREE.Matrix4();

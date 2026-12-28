@@ -64,16 +64,39 @@ export interface PlayerState {
   /** Round trip in milliseconds, as last measured. */
   ping: number;
 }
+/** The campaign's depot lies this far east of the range. */
+export const EAST = 120;
+/** Health after a partner helps you up, and how close they must be. */
+export const REVIVE_HP = 50;
+export const REVIVE_RANGE = 1.7;
 export const MAX_LEAN = 0.4;
 export const FLAG = { sprint: 1, aim: 2, reload: 4, light: 8, protected: 16 } as const;
 
-/** Free for all, or one against one in rounds: a kill ends the round and both start again. */
-export type Mode = 'free' | 'duel';
+/** Free for all, one against one in rounds (a kill ends the round and both start again), or the campaign together. */
+export type Mode = 'free' | 'duel' | 'career';
 export interface Rules {
   mode: Mode;
   /** Players can also hurt each other in the training room. */
   friendly: boolean;
+  /** Career: which mission, counted from 0. */
+  mission: number;
 }
+
+/** One guard as the host sees him: slot, x, z, yaw, pitch, lean, crouch, flags, hp, alert, glance. */
+export type GuardRow = number[];
+/**
+ * Between players on a mission. The room only passes these on: from the host
+ * (who runs the guards) to everyone, from anyone else to the host.
+ */
+export type CrewMessage =
+  | { k: 'state'; at: number; step: number; seconds: number; aid: number; guards: GuardRow[] }
+  | { k: 'shot'; g: number; o: Vec3; d: Vec3[] }
+  | { k: 'say'; g: number; line: string }
+  | { k: 'down'; g: number; by: number; head: boolean; from: [number, number] }
+  | { k: 'fail' }
+  | { k: 'hit'; g: number; part: HitPart; gun: GunId }
+  | { k: 'used'; step: number }
+  | { k: 'aid'; i: number };
 
 /** Everyone trains together until someone deploys the room from the computer. */
 export type MatchPhase = 'training' | 'count' | 'play' | 'over';
@@ -96,11 +119,20 @@ export type ClientMessage =
   | { t: 'rules'; rules: Rules }
   /** Matches have no limit: someone ends them. */
   | { t: 'end' }
+  | { t: 'crew'; m: CrewMessage }
+  /** Career: our own health, since each player judges the guards' bullets that reach them. */
+  | { t: 'vitals'; hp: number }
+  | { t: 'revive'; id: number }
+  /** Career, host only: this mission, from the start. */
+  | { t: 'again'; mission: number }
   | { t: 'ping'; c: number; rtt: number };
 
 /** Server to browser. */
 export type ServerMessage =
-  | { t: 'welcome'; id: number; now: number; phase: MatchPhase; ends: number; broken: number[]; players: PlayerState[]; rules: Rules }
+  | { t: 'welcome'; id: number; now: number; phase: MatchPhase; ends: number; broken: number[]; players: PlayerState[]; rules: Rules; host: number }
+  | { t: 'crew'; from: number; m: CrewMessage }
+  /** Someone helped you up. */
+  | { t: 'up'; hp: number; by: string }
   | { t: 'rules'; rules: Rules }
   | { t: 'full' }
   | { t: 'join'; id: number; name: string }
@@ -119,7 +151,7 @@ export type ServerMessage =
   | { t: 'break'; id: number }
   | { t: 'reset' }
   /** `ends`: server time the phase runs out, 0 for none. Entering training or play puts the props back. */
-  | { t: 'phase'; phase: MatchPhase; ends: number; winner?: number }
+  | { t: 'phase'; phase: MatchPhase; ends: number; winner?: number; host: number }
   /** Why nothing happened. */
   | { t: 'note'; text: string }
   | { t: 'pong'; c: number; now: number };

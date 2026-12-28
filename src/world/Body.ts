@@ -93,8 +93,18 @@ export class Body {
     return best.parent!;
   }
 
-  /** Move the bones to `pose`. */
-  apply(): void {
+  /** Where a joint is once the trunk is posed, in the body's own space. */
+  posed(name: string, out: THREE.Vector3): THREE.Vector3 {
+    return out.copy(this.place(name));
+  }
+
+  /** How a trunk joint is turned once the trunk is posed. */
+  facing(name: Core): THREE.Quaternion {
+    return this.turned.get(name)!;
+  }
+
+  /** Bend the trunk and head to `pose`. The gun is placed on it before the limbs reach. */
+  bend(): void {
     for (const name of ORDER) {
       const bone = this.bones.get(name);
       if (!bone) continue;
@@ -105,6 +115,10 @@ export class Body {
       if (name === 'hips') this.placed.get(name)!.add(this.pose.hips);
       this.write(name);
     }
+  }
+
+  /** Hands and feet to their places in `pose`. */
+  reachOut(): void {
     for (const limb of Object.keys(CHAIN) as Limb[]) this.solve(limb);
   }
 

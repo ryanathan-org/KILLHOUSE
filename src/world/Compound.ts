@@ -1,11 +1,12 @@
 import * as THREE from 'three';
+import { EAST } from '../net/shared';
 import type { KillhouseMap } from './KillhouseMap';
 
 // The campaign's harbour depot. It stands in the same world as the range, far
 // to the east, so bullets, destruction, room culling and preloading all work
 // there as they are. Coordinates below are its own: x is shifted by EAST.
 
-export const EAST = 120;
+export { EAST };
 const FIRST_ZONE = 14;
 const DOOR_H = 2.3;
 const HALF = 0.11;

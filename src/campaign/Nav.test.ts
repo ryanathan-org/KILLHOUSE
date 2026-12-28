@@ -26,6 +26,8 @@ for (const p of way) {
   from = p;
 }
 walls[1].max.x = walls[1].min.x = 0;
+nav.refresh(135, 0);
+assert(nav.free(135, 0), 'a wall that is gone can be walked through');
 walls[0].max.x = 141;
 assert.equal(new Nav({ colliders: walls, canOccupy } as unknown as Physics).path(a, b), null, 'no door, no way');
 console.log('navigation: all passed');

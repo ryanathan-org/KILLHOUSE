@@ -18,6 +18,7 @@ import { isUnlocked, UNLOCK_LEVEL } from './net/career';
 import { Session } from './net/Session';
 import { CODE_PATTERN } from './net/shared';
 import { Campaign } from './campaign/Campaign';
+import { MISSIONS } from './campaign/missions';
 import { campaignPage, careerPage, multiplayerPage } from './ui/MenuPanels';
 import { NetHud } from './ui/NetHud';
 import { loadGunModels } from './guns';
@@ -455,7 +456,7 @@ async function main(): Promise<void> {
   function chooseGun(id: GunId): boolean {
     if (!game) return false;
     const { session, weapon, campaign } = game;
-    if (campaign.active && id !== missionGun && id !== 'g17') {
+    if (campaign.active && !session.mission && id !== missionGun && id !== 'g17') {
       hud.flashToast(`This mission: ${[...new Set([GUNS[missionGun].name, GUNS.g17.name])].join(' and ')}`, 'warn');
       return false;
     }
@@ -494,7 +495,7 @@ async function main(): Promise<void> {
     }
     else if (what === 'campaign') {
       const { campaign, weapon } = game;
-      hud.page((host) => campaignPage(host, session.career, (mission) => {
+      hud.page((host) => campaignPage(host, session.career, GUNS[weapon.gunId].name, (mission) => {
         hud.page(null);
         session.leave();
         missionGun = weapon.gunId;
@@ -649,6 +650,7 @@ async function main(): Promise<void> {
     const session: Session = new Session({
       scene, camera, rig, physics, map, targets, ballistics, weapon, audio, dummies, pistol: sparePistol, desk,
       hud: netHud,
+      campaign: () => campaign,
       onMatch: () => {
         if (!isUnlocked(session.career, weapon.gunId)) chooseGun('g17');
       },
@@ -826,7 +828,7 @@ async function main(): Promise<void> {
     });
     if (input.wheelStep) {
       const { session } = g;
-      const usable = GUN_ORDER.filter((id) => g.campaign.active ? id === missionGun || id === 'g17' : session.phase !== 'play' || isUnlocked(session.career, id));
+      const usable = GUN_ORDER.filter((id) => g.campaign.active && !session.mission ? id === missionGun || id === 'g17' : session.phase !== 'play' || isUnlocked(session.career, id));
       switchGun(g, usable[(usable.indexOf(weapon.gunId) + input.wheelStep + usable.length) % usable.length]);
     }
     weapon.update(dt, input);
@@ -899,8 +901,12 @@ async function main(): Promise<void> {
     }
     if (g.session.online && g.session.nearComputer) {
       const { rules } = g.session;
-      if (input.wasPressed('KeyC')) g.session.send({ t: 'rules', rules: { ...rules, mode: rules.mode === 'duel' ? 'free' : 'duel' } });
-      if (input.wasPressed('KeyV')) g.session.send({ t: 'rules', rules: { ...rules, friendly: !rules.friendly } });
+      if (input.wasPressed('KeyC')) g.session.send({ t: 'rules', rules: { ...rules, mode: ({ duel: 'free', free: 'career', career: 'duel' } as const)[rules.mode] } });
+      if (input.wasPressed('KeyV')) {
+        // Career offers the missions this player has reached.
+        const open = MISSIONS.filter((_, i) => i === 0 || MISSIONS[i - 1].id in g.session.career.missions).length;
+        g.session.send({ t: 'rules', rules: rules.mode === 'career' ? { ...rules, mission: (rules.mission + 1) % open } : { ...rules, friendly: !rules.friendly } });
+      }
     }
     if (input.wasPressed('KeyG') && playing && g.session.alive) {
       openGunsmith();

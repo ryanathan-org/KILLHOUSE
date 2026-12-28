@@ -4,6 +4,8 @@ import type { BodycamRig } from '../camera/BodycamRig';
 import type { Physics } from '../core/Physics';
 import { GUNS } from '../guns/catalog';
 import type { NetHud } from '../ui/NetHud';
+import type { Campaign, Crew, Mate } from '../campaign/Campaign';
+import { MISSIONS } from '../campaign/missions';
 import type { PistolAsset } from '../weapon/ProceduralPistol';
 import type { Ballistics } from '../weapon/Ballistics';
 import type { WeaponSystem } from '../weapon/WeaponSystem';
@@ -30,6 +32,7 @@ export interface SessionParts {
   pistol: PistolAsset;
   desk: DeployDesk;
   hud: NetHud;
+  campaign: () => Campaign;
   /** Entering a match: put away a gun the career has not unlocked. */
   onMatch: () => void;
   /** The connection ended without us asking. */
@@ -47,11 +50,12 @@ export class Session {
   code = '';
   phase: MatchPhase = 'training';
   alive = true;
-  rules: Rules = { mode: 'duel', friendly: false };
+  rules: Rules = { mode: 'duel', friendly: false, mission: 0 };
   readonly career: Career = loadCareer();
 
   private socket: WebSocket | null = null;
   private id = 0;
+  private host = 0;
   private ends = 0;
   /** Server clock minus ours, and the round trip it was measured with. */
   private offset = 0;
@@ -78,6 +82,34 @@ export class Session {
     return (origin, pellets) => {
       first?.(origin, pellets);
       if (this.online) this.send({ t: 'shot', o: round(origin.toArray()), d: pellets.map(round), at: this.now - 100, gun: this.on.weapon.gunId });
+    };
+  }
+
+  /** The mission being played together, if there is one. */
+  get mission(): boolean {
+    return this.phase === 'play' && this.rules.mode === 'career';
+  }
+
+  /** The room as the campaign sees it. */
+  private crew(): Crew {
+    const session = this;
+    return {
+      me: this.id,
+      get host() { return session.host === session.id; },
+      get hostName() { return session.nameOf(session.host); },
+      mates: () => session.players.filter((s) => s.id !== session.id).map((s): Mate => {
+        const body = session.others.get(s.id);
+        const { x, z } = body?.root.position ?? { x: s.p[0], z: s.p[2] };
+        const light = (s.flags & FLAG.light) !== 0;
+        return {
+          id: s.id, name: s.name, hp: s.hp, alive: s.alive, x, z, headX: x + Math.cos(s.yaw) * s.lean, headZ: z - Math.sin(s.yaw) * s.lean,
+          speed: body?.speed ?? 0, sprinting: (s.flags & FLAG.sprint) !== 0, lit: light || session.on.map.litAt(x, z),
+        };
+      }),
+      send: (m) => session.send({ t: 'crew', m }),
+      vitals: (hp) => session.send({ t: 'vitals', hp }),
+      revive: (id) => session.send({ t: 'revive', id }),
+      again: (mission) => session.send({ t: 'again', mission }),
     };
   }
 
@@ -136,6 +168,7 @@ export class Session {
 
   leave(): void {
     this.bank();
+    if (this.mission) this.on.campaign().stop();
     const { socket } = this;
     this.socket = null;
     socket?.close();
@@ -174,6 +207,7 @@ export class Session {
         this.offset = m.now - performance.now();
         this.phase = m.phase;
         this.rules = m.rules;
+        this.host = m.host;
         this.ends = m.ends;
         targets.resetAll();
         map.breakables.reset(physics.position);
@@ -221,8 +255,15 @@ export class Session {
         const muzzle = p.root.visible ? p.muzzle(new THREE.Vector3()) : o.clone();
         m.d.forEach((d, i) => ballistics.fire(o, this.tmp2.set(...d), muzzle, 0, i === 0 && p.root.visible ? p.stats.flash : -1, m.id));
         audio.shot(m.gun, p.stats.loudness, o.set(...m.o), this.muffled(o));
+        if (this.mission) this.on.campaign().noise(o, m.d, 32 * p.stats.loudness);
         return;
       }
+      case 'crew':
+        if (this.mission) this.on.campaign().hear(m.from, m.m);
+        return;
+      case 'up':
+        this.on.campaign().up(m.hp, m.by);
+        return;
       case 'hit':
         hud.hit(m.part === 'head', m.killed);
         audio.hitMark(m.part === 'head');
@@ -277,17 +318,20 @@ export class Session {
   private enter(m: ServerMessage & { t: 'phase' }): void {
     const { hud, map, targets, physics, audio, weapon } = this.on;
     const from = this.phase;
+    const wasMission = this.mission;
     this.phase = m.phase;
+    this.host = m.host;
     this.ends = m.ends;
+    if (wasMission && !this.mission) this.on.campaign().stop();
     if (m.phase === 'count') audio.resetBeep();
-    if (m.phase === 'play' || (m.phase === 'training' && from === 'over')) {
+    if (m.phase === 'play' || (m.phase === 'training' && from !== 'count')) {
       targets.resetAll();
       map.breakables.reset(physics.position);
       hud.result(null);
     }
     if (m.phase === 'play') {
       this.startMatch();
-      hud.banner(this.rules.mode === 'duel' ? '1v1' : 'Fight', this.rules.mode === 'duel' ? 'One life each round' : 'Free for all', 2200);
+      if (!this.mission) hud.banner(this.rules.mode === 'duel' ? '1v1' : 'Fight', this.rules.mode === 'duel' ? 'One life each round' : 'Free for all', 2200);
       audio.action(weapon.gunId);
     }
     if (m.phase === 'training' && from === 'count') hud.banner('Deployment called off', '', 1800);
@@ -310,8 +354,9 @@ export class Session {
   }
 
   private startMatch(): void {
-    this.tally = new MatchTally();
     this.on.onMatch();
+    if (this.mission) this.on.campaign().start(MISSIONS[this.rules.mission] ?? MISSIONS[0], this.crew());
+    else this.tally = new MatchTally();
   }
 
   private take(players: PlayerState[], at: number): void {
@@ -366,9 +411,11 @@ export class Session {
     const left = this.ends ? Math.max(0, (this.ends - now) / 1000) : 0;
     const me = this.me;
     const names = this.players.map((p) => p.name).join(', ');
-    const rules = `C  ${this.rules.mode === 'duel' ? '1V1' : 'FREE FOR ALL'}    V  FRIENDLY FIRE ${this.rules.friendly ? 'ON' : 'OFF'}`;
+    const career = this.rules.mode === 'career';
+    const rules = career ? `C  CAREER    V  ${MISSIONS[this.rules.mission].name.toUpperCase()}` : `C  ${this.rules.mode === 'duel' ? '1V1' : 'FREE FOR ALL'}    V  FRIENDLY FIRE ${this.rules.friendly ? 'ON' : 'OFF'}`;
     if (this.phase === 'count') desk.show([`ROOM ${this.code}`, names], `Deploying in ${Math.ceil(left)}`, 'X  call it off');
-    else desk.show([`ROOM ${this.code}  ${names}`, rules], this.players.length < 2 ? 'Waiting for a second player' : `${this.players.length} players ready`, this.players.length < 2 ? `Send them the code ${this.code}` : 'X  deploy everyone');
+    else desk.show([`ROOM ${this.code}  ${names}`, rules], this.players.length < 2 && !career ? 'Waiting for a second player' : `${this.players.length} ${this.players.length === 1 ? 'player' : 'players'} ready`, this.players.length < 2 && !career ? `Send them the code ${this.code}` : 'X  deploy everyone');
+    if (this.mission) return;
     hud.update({
       phase: this.phase, rules: this.rules, left, code: this.code, hp: this.alive ? (me?.hp ?? 100) : 0,
       players: ranked(this.players), me: this.id, board: showBoard || this.phase === 'over',

@@ -447,6 +447,7 @@ export class BodycamHUD {
     this.setText(this.knockedEl, `${frame.knocked}/${frame.popperTotal}`);
     this.knockedEl.classList.toggle('is-alert', frame.popperTotal > 0 && frame.knocked >= frame.popperTotal);
     if (frame.prompt) this.setText(this.el('hud-prompt'), frame.prompt);
+    this.resetEl.querySelector('kbd')!.textContent = frame.prompt?.startsWith('Bandaging') ? '7' : 'X';
     this.resetEl.classList.toggle('is-visible', !!frame.prompt && !reloading);
 
     for (let i = this.feed.length - 1; i >= 0; i--) {

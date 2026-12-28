@@ -1,4 +1,5 @@
-﻿import * as THREE from 'three';
+﻿import { MELEE_MS } from '../net/shared';
+import * as THREE from 'three';
 import type { BodycamRig } from '../camera/BodycamRig';
 import { Spring, Spring3 } from '../core/Spring';
 import { reloadBeats, sampleBeats } from './reloadMotion';
@@ -10,6 +11,7 @@ import { DroppedMags } from './DroppedMags';
 import { FpsArms, type PistolAsset, type SupportGrip } from './ProceduralPistol';
 import { createHotCoreTexture } from '../fx/FxTextures';
 import { LaserSight } from '../fx/LaserSight';
+import type { CasingKind } from '../fx/Casings';
 import { buildGun, fitPistol, rawToRoot, type GunAsset } from '../guns';
 import { GUN_ORDER } from '../guns/catalog';
 import { GUNS, type GunDef, type GunId, type GunStats, type Loadout } from '../guns/catalog';
@@ -22,9 +24,19 @@ const SLIDE_LOCK_TIME = 0.029;
 const SLIDE_RETURN_TIME = 0.057;
 const SLIDE_SETTLE_TIME = 0.022;
 const SLIDE_CYCLE_TOTAL = SLIDE_LOCK_TIME + SLIDE_RETURN_TIME + SLIDE_SETTLE_TIME;
-const SLIDE_EJECT_TRAVEL = 0.72;
 // Horizontal recoil walk for a sustained burst (radians before scaling).
 const RECOIL_YAW_PATTERN = [0.12, -0.34, 0.62, -0.78, 0.92, -0.55, 0.36, -0.2] as const;
+// Cartridge case shape per gun's calibre.
+const CASING_KIND: Record<GunId, CasingKind> = {
+  g17: '9mm',
+  mp5: '9mm',
+  ak47: '762',
+  akt: '762',
+  aug: '556',
+  garand: '3006',
+  m4s: '12g',
+  r870: '12g',
+};
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -167,6 +179,8 @@ export class WeaponSystem {
   private readonly triggerSpring = new Spring(0, 520, 30, 1);
 
   private cooldown = 0;
+  /** 1 at the start of a strike with the gun, down to 0. */
+  private strike = 0;
   private fireBuffer = 0;
   private triggerHold = 0;
   private elapsed = 0;
@@ -403,7 +417,13 @@ export class WeaponSystem {
   toggleLight(): void {
     if (!this.gun.hasLight) return;
     this.flashlightOn = !this.flashlightOn;
-    this.laserOn = this.flashlightOn;
+    this.syncLightVisuals();
+    this.audio.flashlightClick();
+  }
+
+  toggleLaser(): void {
+    if (!this.gun.hasLaser) return;
+    this.laserOn = !this.laserOn;
     this.syncLightVisuals();
     this.audio.flashlightClick();
   }
@@ -419,6 +439,8 @@ export class WeaponSystem {
     this.triggerHold = Math.max(0, this.triggerHold - stepDt);
 
     if (input.wasPressed('KeyF')) this.toggleLight();
+    if (input.wasPressed('KeyT')) this.toggleLaser();
+    this.strike = Math.max(0, this.strike - stepDt / (MELEE_MS / 1000));
     if (input.wasPressed('KeyR')) this.tryStartReload();
 
     if (this.isReloading) {
@@ -448,7 +470,7 @@ export class WeaponSystem {
     else if (this.rig.sprintBlend < 0.3) this.fireBuffer = Math.max(0, this.fireBuffer - stepDt);
 
     // Out of a sprint the gun has to come up first.
-    if (this.fireBuffer > 0 && this.cooldown <= 0 && !this.isReloading && this.rig.sprintBlend < 0.3) {
+    if (this.fireBuffer > 0 && this.cooldown <= 0 && !this.isReloading && !this.strike && this.rig.sprintBlend < 0.3) {
       this.fireBuffer = 0;
       if (this.ammo > 0) {
         this.shoot();
@@ -526,6 +548,15 @@ export class WeaponSystem {
   // Firing
   // -------------------------------------------------------------------------
 
+  /** Punch the gun forward at someone close. False while the hands are busy. */
+  melee(): boolean {
+    if (this.strike || this.isReloading) return false;
+    this.strike = 1;
+    this.rig.addPositionJolt(0.012, -0.03);
+    this.audio.footstep('rubber', true);
+    return true;
+  }
+
   private shoot(): void {
     const origin = this.camera.getWorldPosition(new THREE.Vector3());
     const direction = this.findAim().clone().sub(origin).normalize();
@@ -541,7 +572,7 @@ export class WeaponSystem {
     this.ejectedThisCycle = false;
 
     const ads = clamp01(this.rig.adsBlend);
-    const kick = this.stats.recoil;
+    const kick = this.stats.recoil * (1 - 0.18 * this.physics.crouch);
     const adsK = (1 - 0.26 * ads) * kick;
     // Taps barely lift the sights; holding the trigger climbs to full recoil.
     const random = () => Math.random() * 2 - 1;
@@ -573,7 +604,7 @@ export class WeaponSystem {
     // Shot patterns do not tighten on the sights, bullets do.
     const spray = clamp01((this.burstIndex - 1) / 8);
     const cone = pellets > 1 ? 0.0011 : lerp(0.014, 0.007, ads) * spray;
-    const spreadRad = cone * this.stats.spread + (speedNorm > 0.35 ? lerp(0.028, 0.012, ads) * speedNorm : 0);
+    const spreadRad = (cone * this.stats.spread + (speedNorm > 0.35 ? lerp(0.028, 0.012, ads) * speedNorm : 0)) * (this.physics.sliding ? 1.3 : 1 - 0.3 * this.physics.crouch);
     const flown: [number, number, number][] = [];
     for (let i = 0; i < pellets; i++) {
       flown.push(this.ballistics.fire(origin, direction, muzzleWorld, spreadRad, i === 0 ? this.stats.flash : -1).clone().normalize().toArray());
@@ -588,7 +619,22 @@ export class WeaponSystem {
     this.gun.ejectPort.getWorldPosition(this.tmpPortPos);
     this.tmpPortRight.setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
     this.camera.getWorldDirection(this.tmpPortForward);
-    this.ballistics.ejectCasing(this.tmpPortPos, this.tmpPortRight, this.tmpPortForward, 0.92 + Math.random() * 0.2);
+    // Clear the gun body and keep the case ahead of the lens: the bullpup
+    // port sits beside the cheek and would spawn behind the near plane.
+    const cameraPos = this.camera.getWorldPosition(this.tmpV1);
+    const ahead = this.tmpV2.copy(this.tmpPortPos).sub(cameraPos).dot(this.tmpPortForward);
+    const minAhead = 0.3;
+    if (ahead < minAhead) this.tmpPortPos.addScaledVector(this.tmpPortForward, minAhead - ahead);
+    this.tmpPortPos.addScaledVector(this.tmpPortRight, 0.03);
+    this.tmpPortPos.y += 0.015;
+    this.ballistics.ejectCasing(
+      this.tmpPortPos,
+      this.tmpPortRight,
+      this.tmpPortForward,
+      0.92 + Math.random() * 0.2,
+      CASING_KIND[this.gun.id],
+      this.physics.velocity,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -875,13 +921,16 @@ export class WeaponSystem {
     const adsY = -this.gun.sightY;
     const adsZ = long ? LONG_ADS_Z : ADS_Z;
 
+    // Out fast, back slower.
+    const gone = 1 - this.strike;
+    const punch = this.strike ? (gone < 0.2 ? Math.sin((gone / 0.2) * Math.PI / 2) : Math.cos(((gone - 0.2) / 0.8) * Math.PI / 2) ** 2) : 0;
     const px = lerp(hip.x, 0, ads) + bobX + 0.03 * sprint + 0.015 * drop;
     const py = lerp(hip.y, adsY, ads) + bobY - (long ? 0.03 : 0.088) * sprint + DRAW.dropY * drop;
-    const pz = lerp(hip.z, adsZ, ads) + this.kickBack.value + 0.036 * sprint + DRAW.dropZ * drop;
+    const pz = lerp(hip.z, adsZ, ads) + this.kickBack.value + 0.036 * sprint + DRAW.dropZ * drop - 0.2 * punch;
 
     const swayScale = 1 - 0.42 * ads;
     const rx = hipRot.x * carry + sprint * (long ? -0.24 : -0.36) + lag.pitch * swayScale + this.kickPitch.value * (1 - 0.15 * ads) + DRAW.dropPitch * drop;
-    const ry = hipRot.y * carry + sprint * (long ? 0.62 : 0.2) + lag.yaw * swayScale + this.kickYaw.value + DRAW.dropYaw * drop;
+    const ry = hipRot.y * carry + sprint * (long ? 0.62 : 0.2) + lag.yaw * swayScale + this.kickYaw.value + DRAW.dropYaw * drop + 0.35 * punch;
     const rz = hipRot.z * carry + sprint * 0.25 + lag.roll * swayScale + this.kickRoll.value + DRAW.dropRoll * drop;
 
     const { position, rotation } = this.weaponRoot;
@@ -935,8 +984,8 @@ export class WeaponSystem {
         this.slideCycleTimer = -1;
       }
 
-      // Brass leaves the port as the slide clears the ejector.
-      if (!this.ejectedThisCycle && travel >= SLIDE_EJECT_TRAVEL) {
+      // Brass leaves the port when the slide reaches the rear stop.
+      if (!this.ejectedThisCycle && t >= SLIDE_LOCK_TIME) {
         this.ejectedThisCycle = true;
         this.ejectCasing();
       }
@@ -965,6 +1014,11 @@ export class WeaponSystem {
     start.lerp(eye, sighted);
     dir.lerp(this.camera.getWorldDirection(this.tmpLaserDir), sighted).normalize();
     if (probe) this.aimDistance = this.ballistics.probe(start, dir, 60)?.distance ?? 60;
+    // The camera stops down for a bright beam on something close, so faces at arm's length keep their features.
+    if (this.spotLight.intensity > 0) {
+      const iris = THREE.MathUtils.clamp((this.aimDistance / 3.4) ** 2, 0.09, 1);
+      this.spotLight.intensity += (WEAPON_LIGHT * iris - this.spotLight.intensity) * 0.15;
+    }
     return start.addScaledVector(dir, this.aimDistance);
   }
 

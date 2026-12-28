@@ -706,7 +706,7 @@ export function createBrassCasingTextures(): { map: THREE.CanvasTexture; roughne
   for (const b of bands) {
     map.ctx.fillStyle = b.color;
     map.ctx.fillRect(0, b.y0 * h, w, (b.y1 - b.y0) * h);
-    const l = Math.round(Math.pow(1 - b.roughness, 1.0) * 255);
+    const l = Math.round(b.roughness * 255);
     rough.ctx.fillStyle = `rgb(${l},${l},${l})`;
     rough.ctx.fillRect(0, b.y0 * h, w, (b.y1 - b.y0) * h);
   }
@@ -739,6 +739,90 @@ export function createBrassCasingTextures(): { map: THREE.CanvasTexture; roughne
   const mapTex = canvasTexture(map.canvas, true, 4);
   const roughTex = canvasTexture(rough.canvas, false, 4);
   return { map: mapTex, roughnessMap: roughTex };
+}
+
+/**
+ * 12 gauge shell maps: ribbed red plastic hull (v=0 brass junction -> v=1
+ * crimped mouth) and the brass head with rim and extractor groove (v=0 base
+ * edge -> v=1 hull junction).
+ */
+export function createShotgunCasingTextures(): {
+  hullMap: THREE.CanvasTexture;
+  baseMap: THREE.CanvasTexture;
+  baseRoughnessMap: THREE.CanvasTexture;
+} {
+  const w = 128;
+  const h = 64;
+  const rand = mulberry32(0x12ba55e);
+  const mk = (): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } => {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+    return { canvas, ctx };
+  };
+  const hull = mk();
+  hull.ctx.fillStyle = '#a3211a';
+  hull.ctx.fillRect(0, 0, w, h);
+  // Subtle vertical draw lines along the plastic.
+  for (let i = 0; i < 70; i++) {
+    const x = rand() * w;
+    hull.ctx.fillStyle = rand() < 0.5 ? `rgba(255,96,70,${0.03 + rand() * 0.07})` : `rgba(30,4,2,${0.04 + rand() * 0.08})`;
+    hull.ctx.fillRect(x, 0, 1 + rand() * 1.5, h);
+  }
+  // Darker star-crimp band at the mouth with six fold shadows.
+  hull.ctx.fillStyle = 'rgba(40,6,4,0.38)';
+  hull.ctx.fillRect(0, 0, w, 0.16 * h);
+  for (let i = 0; i < 6; i++) {
+    const x0 = ((i + 0.5) / 6) * w;
+    hull.ctx.fillStyle = 'rgba(20,3,2,0.32)';
+    hull.ctx.beginPath();
+    hull.ctx.moveTo(x0 - 4, 0);
+    hull.ctx.lineTo(x0 + 4, 0);
+    hull.ctx.lineTo(x0 + 1, 0.15 * h);
+    hull.ctx.lineTo(x0 - 1, 0.15 * h);
+    hull.ctx.closePath();
+    hull.ctx.fill();
+  }
+  const ring = hull.ctx.createLinearGradient(0, 0.16 * h, 0, 0.28 * h);
+  ring.addColorStop(0, 'rgba(255,130,96,0.22)');
+  ring.addColorStop(1, 'rgba(255,130,96,0)');
+  hull.ctx.fillStyle = ring;
+  hull.ctx.fillRect(0, 0.16 * h, w, 0.12 * h);
+
+  const base = mk();
+  const rough = mk();
+  // Canvas top (v=1) meets the hull; bottom (v=0) is the base edge.
+  const bands: Array<{ y0: number; y1: number; color: string; roughness: number }> = [
+    { y0: 0.0, y1: 0.04, color: '#8a6f36', roughness: 0.4 }, // head edge
+    { y0: 0.04, y1: 0.6, color: '#d2a84e', roughness: 0.22 }, // brass head
+    { y0: 0.6, y1: 0.74, color: '#7d6226', roughness: 0.5 }, // extractor groove
+    { y0: 0.74, y1: 0.9, color: '#cfa64d', roughness: 0.24 }, // rim
+    { y0: 0.9, y1: 1.0, color: '#8a6f36', roughness: 0.42 }, // base edge
+  ];
+  for (const b of bands) {
+    base.ctx.fillStyle = b.color;
+    base.ctx.fillRect(0, b.y0 * h, w, (b.y1 - b.y0) * h);
+    const l = Math.round(b.roughness * 255);
+    rough.ctx.fillStyle = `rgb(${l},${l},${l})`;
+    rough.ctx.fillRect(0, b.y0 * h, w, (b.y1 - b.y0) * h);
+  }
+  for (let i = 0; i < 50; i++) {
+    const x = rand() * w;
+    const y0 = rand() * h;
+    const len = 3 + rand() * 16;
+    base.ctx.strokeStyle = rand() < 0.5 ? `rgba(255,238,180,${0.05 + rand() * 0.08})` : `rgba(60,42,14,${0.05 + rand() * 0.08})`;
+    base.ctx.lineWidth = 0.6 + rand() * 1.1;
+    base.ctx.beginPath();
+    base.ctx.moveTo(x, y0);
+    base.ctx.lineTo(x + (rand() - 0.5) * 2, y0 + len);
+    base.ctx.stroke();
+  }
+  return {
+    hullMap: canvasTexture(hull.canvas, true, 4),
+    baseMap: canvasTexture(base.canvas, true, 4),
+    baseRoughnessMap: canvasTexture(rough.canvas, false, 4),
+  };
 }
 
 /** Soft ragged smoke/dust puff. */

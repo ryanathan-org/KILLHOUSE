@@ -3,7 +3,7 @@ import { MISSIONS } from '../src/campaign/missions';
 import map from '../src/net/map.json';
 import {
   BREAK_SECONDS, COMPUTER, COMPUTER_RANGE, COUNT_SECONDS, EAST, EYE_HEIGHT, FLAG, GUN_DAMAGE, MAX_HEALTH, MAX_LEAN, MAX_PLAYERS,
-  MAX_REWIND_MS, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, REVIVE_HP, REVIVE_RANGE, SILENCE_MS, SKINS, SPRINT_SPEED,
+  MAX_REWIND_MS, MELEE_DAMAGE, MELEE_MS, MELEE_RANGE, NAME_MAX, PART_SCALE, PROTECT_SECONDS, rayBox, rayPlayer, REGEN_DELAY, REGEN_PER_SECOND, RESPAWN_SECONDS, REVIVE_HP, REVIVE_RANGE, SILENCE_MS, AWAY_MS, SKINS, SPRINT_SPEED,
   TRAINING_SPAWNS,
   type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Vec3,
 } from '../src/net/shared';
@@ -11,9 +11,9 @@ import {
 // One room's rules. No sockets or timers in here: the caller passes messages
 // and the time in, so the whole match can be tested without a server.
 
-const FLAG_MASK = FLAG.sprint | FLAG.aim | FLAG.reload | FLAG.light;
-/** Messages a client may send per second before it is cut off. */
-const MESSAGE_LIMIT = 160;
+const FLAG_MASK = FLAG.sprint | FLAG.aim | FLAG.reload | FLAG.light | FLAG.crouch;
+/** Messages counted per second; the rest are ignored. After a hiccup, seconds of them can arrive at once. */
+const MESSAGE_LIMIT = 400;
 /** Furthest anyone can be from the middle of the range. */
 const FAR = 160;
 /** Props in the depot are numbered after the ones in map.json. */
@@ -41,8 +41,14 @@ interface Player {
   /** Shots it may fire right now (two, for late packets); refills at the gun's rate. */
   shots: number;
   shotAt: number;
+  meleeAt: number;
   windowAt: number;
   messages: number;
+  /** The connection this player is on, and the secret that lets them come back on another. */
+  link: number;
+  key: string;
+  /** When the connection dropped, 0 while it is up. */
+  awayAt: number;
 }
 
 const finite = (v: unknown, limit: number): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= limit;
@@ -50,6 +56,8 @@ const vec = (v: unknown, limit: number): v is Vec3 => Array.isArray(v) && v.leng
 
 export class Room {
   private readonly players = new Map<number, Player>();
+  /** Connections to players. A player who comes back is on a new one. */
+  private readonly links = new Map<number, Player>();
   private readonly broken = new Set<number>();
   private phase: MatchPhase = 'training';
   private rules: Rules = { mode: 'duel', friendly: false, mission: 0 };
@@ -63,21 +71,58 @@ export class Room {
     return this.players.size;
   }
 
-  /** Returns the new player's id, or null when the room is full. */
+  /** Returns the number of the new connection, or null when the room is full. */
   join(send: (text: string) => void, now: number): number | null {
     if (this.players.size >= MAX_PLAYERS) return null;
     const id = this.nextId++;
-    this.players.set(id, {
+    const p: Player = {
       state: { id, name: 'Player', skin: 'mita', gun: 'g17', p: [0, 0, 8.7], yaw: 0, pitch: 0, lean: 0, flags: 0, hp: MAX_HEALTH, alive: false, kills: 0, deaths: 0, ping: 0 },
-      send, ready: false, past: [], movedAt: now, arriving: 0, hurtAt: 0, respawnAt: 0, protectedUntil: 0, shots: 0, shotAt: now, windowAt: now, messages: 0,
-    });
+      send, ready: false, past: [], movedAt: now, arriving: 0, hurtAt: 0, respawnAt: 0, protectedUntil: 0, shots: 0, shotAt: now, meleeAt: 0, windowAt: now, messages: 0, link: id, key: '', awayAt: 0,
+    };
+    this.players.set(id, p);
+    this.links.set(id, p);
     return id;
   }
 
-  leave(id: number): void {
+  /** They left on purpose, or talk nonsense. */
+  bye(link: number): void {
+    const p = this.links.get(link);
+    if (p) this.leave(p.state.id);
+  }
+
+  /** The connection is gone. Someone who did not say goodbye may still come back. */
+  drop(link: number, now: number): void {
+    const p = this.links.get(link);
+    this.links.delete(link);
+    if (!p) return;
+    if (!p.ready || !p.key) {
+      this.leave(p.state.id);
+      return;
+    }
+    p.awayAt = now;
+    p.protectedUntil = now + AWAY_MS;
+    p.send = () => undefined;
+    this.all({ t: 'note', text: `${p.state.name} lost the connection` });
+  }
+
+  /** The same player on a new connection: everything stays as it was. */
+  private back(now: number, fresh: Player, p: Player): void {
+    this.players.delete(fresh.state.id);
+    this.links.delete(p.link);
+    this.links.set(fresh.link, p);
+    p.link = fresh.link;
+    p.send = fresh.send;
+    p.windowAt = now;
+    p.messages = p.protectedUntil = 0;
+    this.tell(p, { t: 'welcome', rules: this.rules, host: this.host, id: p.state.id, now, phase: this.phase, ends: this.ends, broken: [...this.broken], players: this.states() });
+    for (const o of this.ready()) if (o !== p) this.tell(o, { t: 'note', text: `${p.state.name} is back` });
+  }
+
+  private leave(id: number): void {
     const p = this.players.get(id);
     if (!p) return;
     this.players.delete(id);
+    this.links.delete(p.link);
     if (p.ready) this.all({ t: 'leave', id, name: p.state.name });
     if (this.career && id === this.host && this.players.size) {
       this.enter('training', this.last);
@@ -96,14 +141,14 @@ export class Room {
   }
 
   /** Returns false when the client should be dropped. */
-  message(id: number, text: string, now: number): boolean {
-    const p = this.players.get(id);
-    if (!p || text.length > 3000) return false;
+  message(link: number, text: string, now: number): boolean {
+    const p = this.links.get(link);
+    if (!p || text.length > 6000) return false;
     if (now - p.windowAt > 1000) {
       p.windowAt = now;
       p.messages = 0;
     }
-    if (++p.messages > MESSAGE_LIMIT) return false;
+    if (++p.messages > MESSAGE_LIMIT) return true;
     let m: ClientMessage;
     try {
       m = JSON.parse(text) as ClientMessage;
@@ -111,6 +156,7 @@ export class Room {
       return false;
     }
     if (!m || typeof m !== 'object') return false;
+    if (m.t === 'bye') return false;
     if (m.t === 'hello') this.hello(p, m, now);
     else if (p.ready) this.handle(p, m, now);
     return true;
@@ -118,6 +164,13 @@ export class Room {
 
   private hello(p: Player, m: ClientMessage & { t: 'hello' }, now: number): void {
     if (p.ready) return;
+    const key = typeof m.key === 'string' && m.key.length >= 16 && m.key.length <= 64 ? m.key : '';
+    const before = key && [...this.players.values()].find((o) => o.ready && o.key === key);
+    if (before) {
+      this.back(now, p, before);
+      return;
+    }
+    p.key = key;
     p.ready = true;
     // Control characters out; the browser shows names as plain text only.
     const name = typeof m.name === 'string' ? m.name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e]/g, '').trim().slice(0, NAME_MAX) : '';
@@ -151,8 +204,10 @@ export class Room {
           if (step > 1 && now - p.arriving < 1500) return;
           p.arriving = 0;
         }
-        const allowed = SPRINT_SPEED * 1.3 * Math.min(1, (now - p.movedAt) / 1000) + 0.6;
+        // Whoever was cut off kept walking on their own screen.
+        const allowed = SPRINT_SPEED * 1.3 * Math.min(p.awayAt ? AWAY_MS / 1000 : 1, (now - p.movedAt) / 1000) + 0.6;
         p.movedAt = now;
+        p.awayAt = 0;
         if (step > allowed || this.blocked(to)) {
           p.arriving = now;
           this.tell(p, { t: 'spawn', p: s.p, yaw: s.yaw, fix: true });
@@ -165,6 +220,9 @@ export class Room {
       }
       case 'shot':
         this.shot(p, m, now);
+        return;
+      case 'melee':
+        this.melee(p, now);
         return;
       case 'break':
         if (!Number.isInteger(m.id) || m.id < 0 || m.id >= (this.career ? MAX_PROPS : map.props) || this.broken.has(m.id) || !s.alive) return;
@@ -267,7 +325,7 @@ export class Room {
       for (const q of this.players.values()) {
         if (q === p || !q.ready || !q.state.alive || now < q.protectedUntil) continue;
         const then = this.positionAt(q, at);
-        const h = rayPlayer(m.o, d, then.p, best?.distance ?? wall, then.lean);
+        const h = rayPlayer(m.o, d, then.p, best?.distance ?? wall, then.lean, q.state.flags & FLAG.crouch ? 1 : 0);
         if (h) best = { q, ...h };
       }
       if (!best) continue;
@@ -276,31 +334,51 @@ export class Room {
       if (best.part === 'head') sum.part = 'head';
       hurt.set(best.q, sum);
     }
-    for (const [q, h] of hurt) {
-      const v = q.state;
-      const damage = Math.round(h.damage);
-      v.hp = Math.max(0, v.hp - damage);
-      q.hurtAt = now;
-      const killed = v.hp === 0;
-      this.tell(p, { t: 'hit', victim: v.id, part: h.part, damage, killed });
-      this.tell(q, { t: 'hurt', by: s.id, from: s.p, damage, hp: v.hp });
-      if (!killed) continue;
-      v.alive = false;
-      q.respawnAt = now + RESPAWN_SECONDS * 1000;
-      if (match) {
-        v.deaths += 1;
-        s.kills += 1;
-        // The round is over: the winner starts again too.
-        if (this.rules.mode === 'duel') p.respawnAt = q.respawnAt;
-      }
-      this.all({ t: 'kill', by: s.id, victim: v.id, gun: m.gun, head: h.part === 'head' });
+    for (const [q, h] of hurt) this.damage(p, q, Math.round(h.damage), h.part, now);
+  }
+
+  /** The gun swung at the nearest player right in front. */
+  private melee(p: Player, now: number): void {
+    const s = p.state;
+    if (!s.alive || this.career || now - p.meleeAt < MELEE_MS - 100) return;
+    p.meleeAt = now;
+    if (this.phase !== 'play' && !(this.rules.friendly && this.phase !== 'over')) return;
+    for (const q of this.players.values()) {
+      const [dx, dz] = [q.state.p[0] - s.p[0], q.state.p[2] - s.p[2]];
+      const far = Math.hypot(dx, dz);
+      if (q === p || !q.ready || !q.state.alive || now < q.protectedUntil || far > MELEE_RANGE + 0.3 || far < 0.01) continue;
+      const d: Vec3 = [dx / far, 0, dz / far];
+      if (-Math.sin(s.yaw) * d[0] - Math.cos(s.yaw) * d[2] < 0.65 || this.wall([s.p[0], 1.2, s.p[2]], d) < far) continue;
+      this.damage(p, q, MELEE_DAMAGE, 'torso', now);
+      return;
     }
+  }
+
+  private damage(p: Player, q: Player, damage: number, part: 'head' | 'torso' | 'legs', now: number): void {
+    const s = p.state;
+    const match = this.phase === 'play';
+    const v = q.state;
+    v.hp = Math.max(0, v.hp - damage);
+    q.hurtAt = now;
+    const killed = v.hp === 0;
+    this.tell(p, { t: 'hit', victim: v.id, part, damage, killed });
+    this.tell(q, { t: 'hurt', by: s.id, from: s.p, damage, hp: v.hp });
+    if (!killed) return;
+    v.alive = false;
+    q.respawnAt = now + RESPAWN_SECONDS * 1000;
+    if (match) {
+      v.deaths += 1;
+      s.kills += 1;
+      // The round is over: the winner starts again too.
+      if (this.rules.mode === 'duel') p.respawnAt = q.respawnAt;
+    }
+    this.all({ t: 'kill', by: s.id, victim: v.id, gun: s.gun, head: part === 'head' });
   }
 
   tick(now: number): void {
     const dt = Math.min(0.5, (now - (this.last || now)) / 1000);
     this.last = now;
-    for (const [id, p] of this.players) if (now - p.windowAt > SILENCE_MS) this.leave(id);
+    for (const [id, p] of this.players) if (now - p.windowAt > (this.links.has(p.link) ? SILENCE_MS : AWAY_MS)) this.leave(id);
     const enough = this.rules.mode === 'career' ? this.players.has(this.host) : this.ready().length >= 2;
     if (this.phase === 'count' && !enough) this.enter('training', now, false);
     else if (this.phase === 'play' && !enough) this.enter('over', now);

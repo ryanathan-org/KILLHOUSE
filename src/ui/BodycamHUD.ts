@@ -50,8 +50,8 @@ const TEMPLATE = /* html */ `
 
     <footer class="hud-bottom">
       <div class="hud-bottom-left">
-        <div class="hud-line" id="hud-light"><span>Light</span><b id="hud-light-state">ON</b></div>
-        <div class="hud-line" id="hud-laser"><span>Laser</span><b id="hud-laser-state">ON</b></div>
+        <div class="hud-line" id="hud-light"><span>Light</span><kbd>F</kbd><b id="hud-light-state">ON</b></div>
+        <div class="hud-line" id="hud-laser"><span>Laser</span><kbd>T</kbd><b id="hud-laser-state">ON</b></div>
         <div class="hud-line hud-line-stance" id="hud-stance">HIP</div>
         <button class="hud-quality" id="hud-quality" type="button" title="Render quality — click to cycle, P toggles potato mode">Quality: High</button>
       </div>
@@ -121,11 +121,15 @@ const TEMPLATE = /* html */ `
         <div><kbd>LMB</kbd><span>Fire</span></div>
         <div><kbd>RMB</kbd><span>Aim down sights</span></div>
         <div><kbd>R</kbd><span>Reload</span></div>
-        <div><kbd>F</kbd><span>Weapon light / laser</span></div>
+        <div><kbd>F</kbd><span>Flashlight</span></div>
+        <div><kbd>T</kbd><span>Laser</span></div>
         <div><kbd>1</kbd>-<kbd>8</kbd><span>or wheel, switch gun</span></div>
         <div><kbd>G</kbd><span>Gunsmith</span></div>
         <div><kbd>Q</kbd><kbd>E</kbd><span>Lean</span></div>
         <div><kbd>Shift</kbd><span>Sprint</span></div>
+        <div><kbd>C</kbd><span>Crouch, or slide while sprinting</span></div>
+        <div><kbd>Space</kbd><span>Climb over low cover</span></div>
+        <div><kbd>V</kbd><span>Hit with the gun (quiet from behind)</span></div>
         <div><kbd>X</kbd><span>Use console, computer or objective</span></div>
         <div><kbd>Tab</kbd><span>Scoreboard (multiplayer)</span></div>
         <div><kbd>\`</kbd><span>Settings menu (also H)</span></div>

@@ -1,5 +1,5 @@
 import { clock, parFor } from '../campaign/Campaign';
-import { MISSIONS, type Mission } from '../campaign/missions';
+import { MISSIONS, openMissions, type Mission } from '../campaign/missions';
 import { GUN_ORDER, GUNS } from '../guns/catalog';
 import { MAX_LEVEL, rankFor, UNLOCK_LEVEL, type Career } from '../net/career';
 import { CODE_PATTERN, NAME_MAX, SKINS, type Rules, type Skin } from '../net/shared';
@@ -102,12 +102,12 @@ export function multiplayerPage(host: HTMLElement, invited: string, join: (code:
 
 export function campaignPage(host: HTMLElement, c: Career, gun: string, play: (m: Mission) => void, back: () => void): void {
   const rows = MISSIONS.map((m, i) => {
-    const open = i === 0 || MISSIONS[i - 1].id in c.missions;
+    const open = i < openMissions(Object.keys(c.missions).length) || m.id in c.missions;
     const best = c.missions[m.id];
     const go = make('button', { type: 'button', className: 'overlay-gunsmith', textContent: best ? 'Play again' : 'Start', disabled: !open });
     go.addEventListener('click', () => play(m));
     return make('li', { className: open ? '' : 'is-shut' },
-      make('div', {}, make('b', { textContent: `${i + 1}. ${m.name}` }), make('span', { textContent: open ? (best ? `Rating ${c.ratings[m.id] ?? 1} of 3, best time ${clock(best)} (aim for ${clock(parFor(m))})` : `${m.reward} experience`) : `Finish ${MISSIONS[i - 1].name} first` })),
+      make('div', {}, make('b', { textContent: `${i + 1}. ${m.name}` }), make('span', { textContent: open ? (best ? `Rating ${c.ratings[m.id] ?? 1} of 3, best time ${clock(best)} (aim for ${clock(parFor(m))})` : `${m.reward} experience`) : 'Finish one more mission first' })),
       make('p', { textContent: m.brief }), go);
   });
   host.replaceChildren(

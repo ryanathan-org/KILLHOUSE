@@ -28,21 +28,21 @@ export class KillhouseRoom implements DurableObject {
       socket.close(1000, 'full');
       return new Response(null, { status: 101, webSocket: client });
     }
-    const gone = (): void => {
-      this.room.leave(id);
-      if (!this.room.size) {
-        clearInterval(this.timer);
-        this.timer = undefined;
-      }
-    };
+    const gone = (): void => this.room.drop(id, Date.now());
     socket.addEventListener('message', (e) => {
       if (typeof e.data === 'string' && this.room.message(id, e.data, Date.now())) return;
-      socket.close(1008, 'bad message');
-      gone();
+      this.room.bye(id);
+      socket.close(1000, 'bye');
     });
     socket.addEventListener('close', gone);
     socket.addEventListener('error', gone);
-    this.timer ??= setInterval(() => this.room.tick(Date.now()), 1000 / TICK_RATE);
+    this.timer ??= setInterval(() => {
+      this.room.tick(Date.now());
+      // Also runs while the last player's place is being kept.
+      if (this.room.size) return;
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }, 1000 / TICK_RATE);
     return new Response(null, { status: 101, webSocket: client });
   }
 }

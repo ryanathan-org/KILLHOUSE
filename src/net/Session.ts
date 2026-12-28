@@ -15,7 +15,7 @@ import { zoneMaskAt, type KillhouseMap } from '../world/KillhouseMap';
 import type { TargetRange } from '../world/Targets';
 import { loadCareer, MatchTally, saveCareer, type Career, type MatchResult } from './career';
 import { RemotePlayer } from './RemotePlayer';
-import { COMPUTER, COMPUTER_RANGE, FLAG, RESPAWN_SECONDS, TICK_RATE, type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Skin, type Vec3 } from './shared';
+import { AWAY_MS, COMPUTER, COMPUTER_RANGE, FLAG, RESPAWN_SECONDS, TICK_RATE, type ClientMessage, type MatchPhase, type PlayerState, type Rules, type ServerMessage, type Skin, type Vec3 } from './shared';
 
 export interface SessionParts {
   scene: THREE.Scene;
@@ -54,6 +54,10 @@ export class Session {
   readonly career: Career = loadCareer();
 
   private socket: WebSocket | null = null;
+  /** Set while the connection is down and we are trying to get back in. */
+  private lostAt = 0;
+  private heardAt = 0;
+  private retry = 0;
   private id = 0;
   private host = 0;
   private ends = 0;
@@ -73,7 +77,10 @@ export class Session {
   private readonly tmp2 = new THREE.Vector3();
 
   constructor(private readonly on: SessionParts) {
-    window.addEventListener('pagehide', () => this.bank());
+    window.addEventListener('pagehide', () => {
+      this.bank();
+      this.send({ t: 'bye' });
+    });
     on.map.breakables.onBreak = (prop) => this.send({ t: 'break', id: prop.id });
     on.weapon.onShotFired = this.chain(on.weapon.onShotFired);
   }
@@ -103,7 +110,7 @@ export class Session {
         const light = (s.flags & FLAG.light) !== 0;
         return {
           id: s.id, name: s.name, hp: s.hp, alive: s.alive, x, z, headX: x + Math.cos(s.yaw) * s.lean, headZ: z - Math.sin(s.yaw) * s.lean,
-          speed: body?.speed ?? 0, sprinting: (s.flags & FLAG.sprint) !== 0, lit: light || session.on.map.litAt(x, z),
+          speed: body?.speed ?? 0, sprinting: (s.flags & FLAG.sprint) !== 0, crouch: body?.crouch ?? 0, lit: light || session.on.map.litAt(x, z),
         };
       }),
       send: (m) => session.send({ t: 'crew', m }),
@@ -134,40 +141,61 @@ export class Session {
   join(code: string, name: string, skin: Skin, rules?: Rules): Promise<void> {
     this.leave();
     this.code = code;
+    const key = crypto.randomUUID();
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(roomUrl(code));
-      this.socket = socket;
       let settled = false;
-      const fail = (why: string): void => {
-        window.clearTimeout(patience);
-        if (this.socket !== socket) return;
-        this.leave();
-        if (settled) this.on.onLost(why);
-        else reject(new Error(why));
-        settled = true;
-      };
-      const patience = window.setTimeout(() => fail('The room server did not answer.'), 8000);
-      socket.onopen = () => this.send({ t: 'hello', name, skin, gun: this.on.weapon.gunId, rules });
-      socket.onmessage = (e) => {
-        if (this.socket !== socket) return;
-        const m = JSON.parse(String(e.data)) as ServerMessage;
-        if (m.t === 'full') {
-          fail('That room is full.');
-          return;
-        }
-        this.receive(m);
-        if (m.t === 'welcome' && !settled) {
-          settled = true;
+      const connect = (): void => {
+        const socket = new WebSocket(roomUrl(code));
+        this.socket = socket;
+        const fail = (why: string, final = false): void => {
           window.clearTimeout(patience);
+          if (this.socket !== socket) return;
+          if (settled && !final) {
+            const now = performance.now();
+            this.lostAt ||= now;
+            if (now - this.lostAt < AWAY_MS - 5000) {
+              this.socket = null;
+              socket.close();
+              this.retry = window.setTimeout(connect, 700);
+              return;
+            }
+          }
+          this.leave();
+          if (settled) this.on.onLost(why);
+          else reject(new Error(why));
+          settled = true;
+        };
+        const patience = window.setTimeout(() => fail('The room server did not answer.'), 8000);
+        socket.onopen = () => this.send({ t: 'hello', name, skin, gun: this.on.weapon.gunId, rules, key });
+        socket.onmessage = (e) => {
+          if (this.socket !== socket) return;
+          this.heardAt = performance.now();
+          const m = JSON.parse(String(e.data)) as ServerMessage;
+          if (m.t === 'full') {
+            fail('That room is full.', true);
+            return;
+          }
+          this.receive(m);
+          if (m.t !== 'welcome') return;
+          window.clearTimeout(patience);
+          settled = true;
           resolve();
-        }
+        };
+        socket.onclose = () => fail(settled ? 'Connection to the room lost.' : 'Multiplayer is not available at this address.');
+        this.giveUp = () => fail('Connection to the room lost.');
       };
-      socket.onclose = () => fail(settled ? 'Connection to the room lost.' : 'Multiplayer is not available at this address.');
+      connect();
     });
   }
 
+  /** The line has gone quiet without closing. */
+  private giveUp: () => void = () => undefined;
+
   leave(): void {
     this.bank();
+    this.send({ t: 'bye' });
+    window.clearTimeout(this.retry);
+    this.lostAt = 0;
     if (this.mission) this.on.campaign().stop();
     const { socket } = this;
     this.socket = null;
@@ -203,6 +231,39 @@ export class Session {
     const { hud, map, targets, physics, rig, weapon, ballistics, audio } = this.on;
     switch (m.t) {
       case 'welcome': {
+        const again = this.lostAt > 0;
+        this.lostAt = 0;
+        const mine = m.players.find((q) => q.id === m.id);
+        if (again && m.id === this.id && m.phase === this.phase && m.rules.mission === this.rules.mission) {
+          // Back in the same place: only catch up.
+          this.bestTrip = Infinity;
+          this.offset = m.now - performance.now();
+          this.rules = m.rules;
+          this.host = m.host;
+          this.ends = m.ends;
+          for (const b of m.broken) if (map.breakables.props[b] && !map.breakables.props[b].broken) map.breakables.break(b);
+          this.take(m.players, m.now);
+          if (this.mission) this.on.campaign().resync();
+          else if (mine && mine.alive !== this.alive) {
+            this.alive = mine.alive;
+            if (mine.alive) {
+              physics.setSpawn(mine.p[0], mine.p[2]);
+              hud.alive();
+            }
+          }
+          hud.banner('Back in the room', '', 1500);
+          return;
+        }
+        if (again) {
+          // The place is gone (the server started afresh, or the match moved on): come in like anyone else.
+          window.clearInterval(this.pingTimer);
+          if (this.mission) this.on.campaign().stop();
+          this.bank();
+          this.alive = true;
+          this.bestTrip = Infinity;
+          if (mine) physics.setSpawn(mine.p[0], mine.p[2]);
+          hud.banner('The room started again', '', 2600);
+        }
         this.id = m.id;
         this.offset = m.now - performance.now();
         this.phase = m.phase;
@@ -392,20 +453,24 @@ export class Session {
   update(dt: number, zoneMask: number, showBoard: boolean): void {
     if (!this.online) return;
     const { physics, rig, weapon, map, audio, camera, hud, desk } = this.on;
+    // The room speaks twenty times a second; long silence means the line is dead.
+    if (!this.lostAt && performance.now() - this.heardAt > 7000 && dt < 0.5) this.giveUp();
+    if (this.lostAt) hud.banner('Connection lost', 'Getting back in', 300);
     this.sendIn -= dt;
     if (this.sendIn <= 0) {
       this.sendIn = Math.max(0, this.sendIn + 1 / TICK_RATE);
-      const flags = (physics.sprinting ? FLAG.sprint : 0) | (rig.adsBlend > 0.5 ? FLAG.aim : 0) | (weapon.isReloading ? FLAG.reload : 0) | (weapon.flashlightOn && weapon.hasLight ? FLAG.light : 0);
+      const flags = (physics.sprinting ? FLAG.sprint : 0) | (rig.adsBlend > 0.5 ? FLAG.aim : 0) | (weapon.isReloading ? FLAG.reload : 0) | (weapon.flashlightOn && weapon.hasLight ? FLAG.light : 0) | (physics.crouch > 0.5 ? FLAG.crouch : 0);
       if (this.alive) this.send({ t: 'move', p: round(physics.position.toArray()), yaw: rig.viewYaw, pitch: rig.viewPitch, lean: Math.round(rig.leanOffsetApplied * 1000) / 1000, flags, gun: weapon.gunId });
     }
     const now = this.now;
     for (const p of this.others.values()) {
       const { x, z } = p.root.position;
+      p.crouch += (((p.state.flags & FLAG.crouch) !== 0 && p.state.alive ? 1.15 : 0) - p.crouch) * (1 - Math.exp(-11 * dt));
       p.update(dt, now, camera.position, (zoneMaskAt(x, z) & zoneMask) !== 0);
       const run = (p.state.flags & FLAG.sprint) !== 0;
       if (p.stepped > (run ? 1.25 : 0.8)) {
         p.stepped = 0;
-        if (p.state.alive) audio.footstep(map.getFloorSurface(x, z), run, p.root.position, this.muffled(this.tmp.copy(p.root.position).setY(1)));
+        if (p.state.alive && p.crouch < 0.5) audio.footstep(map.getFloorSurface(x, z), run, p.root.position, this.muffled(this.tmp.copy(p.root.position).setY(1)));
       }
     }
     const left = this.ends ? Math.max(0, (this.ends - now) / 1000) : 0;

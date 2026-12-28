@@ -12,10 +12,13 @@ export interface GuardSpec {
   walk?: [number, number][];
   /** Comes in from this spot once that many objectives are done. */
   after?: number;
+  /** The man the warrant is for: he fights with little heart and gives up when hurt, hit or cornered. */
+  wanted?: { name: string };
 }
 
 export type Objective =
   | { kind: 'use'; text: string; item: 'log' | 'tracker' | 'safe'; verb: string; seconds: number; at: [number, number, number] }
+  | { kind: 'arrest'; text: string; verb: string; seconds: number }
   | { kind: 'clear'; text: string }
   | { kind: 'leave'; text: string };
 
@@ -62,6 +65,33 @@ export const MISSIONS: Mission[] = [
       { x: -14, z: 10, yaw: 0, gun: 'mp5', after: 1 },
     ],
     aid: [[-3.3, 8.6], [11, -14.6]],
+  },
+  {
+    id: 'warrant',
+    name: 'Arrest Warrant',
+    brief: 'There is a warrant for Viktor Renn, the depot manager. He is in the back office tonight, in a blue sweater. Bring him to the gate alive: wound him, hit him with the gun or corner him alone, and he gives up. If he dies, the job has failed.',
+    start: [0, 31, 0],
+    shooters: 2,
+    damage: 0.32,
+    error: 1.5,
+    reward: 400,
+    objectives: [
+      { kind: 'arrest', text: 'Arrest Viktor Renn', verb: 'Put the cuffs on', seconds: 2 },
+      { kind: 'leave', text: 'Take him to the gate' },
+    ],
+    guards: [
+      { x: 14.6, z: -20.6, yaw: 1.4, gun: 'g17', wanted: { name: 'Viktor Renn' } },
+      { x: -2.5, z: 15, yaw: -1.57, gun: 'mp5', walk: [[10, 14.5], [10, 19], [-2.5, 19]] },
+      { x: 1.8, z: 8, yaw: 1.2, gun: 'g17' },
+      { x: 0, z: 0.3, yaw: 1.57, gun: 'ak47', walk: [[-17, 0], [17, -0.3]] },
+      { x: -11, z: -4, yaw: 0, gun: 'mp5', walk: [[-1.5, -3.5]] },
+      { x: 9.8, z: -10.6, yaw: 0, gun: 'r870' },
+      { x: 2, z: -20, yaw: -1.57, gun: 'aug' },
+      { x: 17.8, z: -10.4, yaw: 3, gun: 'g17' },
+      { x: 6, z: 20, yaw: 3.1, gun: 'ak47', after: 1 },
+      { x: -17, z: -18.8, yaw: -2, gun: 'mp5', after: 1 },
+    ],
+    aid: [[-3.3, 8.6], [11, -14.6], [7, -23]],
   },
   {
     id: 'trackers',
@@ -216,3 +246,6 @@ export const MISSIONS: Mission[] = [
     aid: [[-5, 11], [11.2, -9.2], [11, -14.6]],
   },
 ];
+
+/** How many missions, from the first, are open after finishing `done` of them: always two new ones to choose from. */
+export const openMissions = (done: number): number => Math.min(MISSIONS.length, done + 2);

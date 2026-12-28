@@ -18,7 +18,7 @@ import { isUnlocked, UNLOCK_LEVEL } from './net/career';
 import { Session } from './net/Session';
 import { CODE_PATTERN } from './net/shared';
 import { Campaign } from './campaign/Campaign';
-import { MISSIONS } from './campaign/missions';
+import { openMissions } from './campaign/missions';
 import { campaignPage, careerPage, multiplayerPage } from './ui/MenuPanels';
 import { NetHud } from './ui/NetHud';
 import { loadGunModels } from './guns';
@@ -136,6 +136,20 @@ function qualityPixelRatio(mode: QualityPreset): number {
 function atMost(seconds: number, step: Promise<unknown>): Promise<unknown> {
   return Promise.race([step, new Promise((resolve) => window.setTimeout(resolve, seconds * 1000))]);
 }
+
+// One dropped request must not stop the whole game from loading.
+const fetchOnce = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  for (let wait = 400; wait < 3000; wait *= 2) {
+    try {
+      return await fetchOnce(input instanceof Request ? input.clone() : input, init);
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+  return fetchOnce(input, init);
+};
 
 function nextFrame(): Promise<void> {
   return new Promise((resolve) => {
@@ -656,8 +670,8 @@ async function main(): Promise<void> {
       },
       onLost: (why) => toMainMenu(why),
     });
-    const campaign: Campaign = new Campaign({ scene, camera, rig, physics, map, ballistics, weapon, audio, hud: netHud, career: session.career, guard, pistol: sparePistol });
-    simpleMaterials = new SimpleMaterials([...['killhouse_map', 'steel_target_range'].flatMap((n) => scene.getObjectByName(n) ?? []), ...campaign.guards.map((q) => q.body.root)]);
+    const campaign: Campaign = new Campaign({ scene, camera, rig, physics, map, ballistics, weapon, audio, hud: netHud, career: session.career, guard, civilian: dummies.male.another!, pistol: sparePistol });
+    simpleMaterials = new SimpleMaterials([...['killhouse_map', 'steel_target_range'].flatMap((n) => scene.getObjectByName(n) ?? []), ...[...campaign.guards, campaign.wanted].map((q) => q.body.root)]);
     const gunsmith = new Gunsmith(app, renderer, pistol, loadouts, (id) => {
       saveLoadouts(loadouts, id);
       chooseGun(id);
@@ -809,6 +823,16 @@ async function main(): Promise<void> {
     // Sprinting is suppressed while aiming down sights or reloading.
     const wantsSprint = sprintHeld && !adsHeld && !weapon.isReloading && !weapon.wantsFire;
 
+    // C and V belong to the computer while standing at it.
+    const atDesk = g.session.online && g.session.nearComputer;
+    if (input.wasPressed('KeyC') && !atDesk) physics.toggleCrouch();
+    if (input.wasPressed('Space') && !physics.climbing) {
+      if (!physics.tryClimb(rig.getAimYaw()) && physics.crouch > 0.5) physics.toggleCrouch();
+    }
+    if (input.wasPressed('KeyV') && !atDesk && !physics.climbing && weapon.melee()) {
+      if (g.campaign.active) g.campaign.melee();
+      else if (g.session.online) g.session.send({ t: 'melee' });
+    }
     physics.update(dt, {
       forward: axes.forward,
       strafe: axes.strafe,
@@ -820,7 +844,8 @@ async function main(): Promise<void> {
     rig.update(dt, physics, {
       lean: input.getLeanAxis(),
       ads: adsReq,
-      sprinting: physics.sprinting,
+      // Hands are busy while climbing: the gun goes down as in a sprint.
+      sprinting: physics.sprinting || physics.climbing,
     });
 
     GUN_ORDER.forEach((id, i) => {
@@ -846,7 +871,7 @@ async function main(): Promise<void> {
       }
     }
 
-    if (physics.justStepped) {
+    if (physics.justStepped && physics.crouch < 0.5) {
       audio.footstep(map.getFloorSurface(physics.position.x, physics.position.z), physics.sprinting);
     }
 
@@ -904,7 +929,7 @@ async function main(): Promise<void> {
       if (input.wasPressed('KeyC')) g.session.send({ t: 'rules', rules: { ...rules, mode: ({ duel: 'free', free: 'career', career: 'duel' } as const)[rules.mode] } });
       if (input.wasPressed('KeyV')) {
         // Career offers the missions this player has reached.
-        const open = MISSIONS.filter((_, i) => i === 0 || MISSIONS[i - 1].id in g.session.career.missions).length;
+        const open = openMissions(Object.keys(g.session.career.missions).length);
         g.session.send({ t: 'rules', rules: rules.mode === 'career' ? { ...rules, mission: (rules.mission + 1) % open } : { ...rules, friendly: !rules.friendly } });
       }
     }

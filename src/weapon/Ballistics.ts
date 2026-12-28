@@ -4,9 +4,8 @@ import type { ImpactSurface, SoundSynth } from '../audio/SoundSynth';
 import type { Breakables, BreakableProp } from '../world/Breakables';
 import type { TargetHitResult, TargetRange } from '../world/Targets';
 import { zoneMaskAt } from '../world/KillhouseMap';
-import { CasingField } from '../fx/Casings';
+import { CasingField, type CasingKind } from '../fx/Casings';
 import {
-  createBrassCasingTextures,
   createHotCoreTexture,
   createImpactDecalAsset,
   createMuzzleFireballFrames,
@@ -33,6 +32,8 @@ const IMPACT_LIGHT_POOL = 2;
 const SPARK_POOL = 340;
 const DEBRIS_POOL = 280;
 const SMOKE_POOL = 46;
+const MUZZLE_VARIANTS = 3;
+const MUZZLE_FRAMES = 4;
 
 export interface ProbeHit {
   distance: number;
@@ -235,23 +236,30 @@ export class Ballistics {
   private readonly flashCone: THREE.Mesh;
   private readonly flashConeMaterial: THREE.MeshBasicMaterial;
   private readonly flashConePositions = new Float32Array(12);
-  private readonly flashFrames: THREE.CanvasTexture[];
+  private readonly flashFrames: THREE.CanvasTexture[][];
+  private flashVariant = -1;
   private flashFrame = -1;
   private flashTime = 0;
   private flashPeak = 0;
-  private readonly flashDuration = 0.14;
-  private readonly flashBurstTime = 0.055;
+  private readonly flashDuration = 0.045;
+  private readonly flashBurstTime = 0.028;
   private flashScale = 1;
   private flashPlumeLen = 0.34;
   private flashPlumeWidth = 0.22;
+  private readonly flashDir = new THREE.Vector3();
+  private readonly flashToCam = new THREE.Vector3();
+  private readonly flashXAxis = new THREE.Vector3();
+  private readonly flashYAxis = new THREE.Vector3();
+  private readonly flashConeQuat = new THREE.Quaternion();
+  private readonly flashRollQuat = new THREE.Quaternion();
+  private readonly flashBore = new THREE.Vector3(1, 0, 0);
+  private readonly flashSmokeDir = new THREE.Vector3();
 
   // --- Impact lights ---------------------------------------------------------
   private readonly impactLights: ImpactLight[] = [];
   private nextImpactLight = 0;
 
   // --- Brass casings ---------------------------------------------------------
-  private readonly shellGeometry: THREE.BufferGeometry;
-  private readonly shellMaterial: THREE.MeshStandardMaterial;
   private readonly casings: CasingField;
 
   // --- Graphics preset -------------------------------------------------------
@@ -500,14 +508,15 @@ export class Ballistics {
     this.scene.add(this.flashGroup);
 
     // Forward powder plume as a billboarded quad (u: muzzle -> tip) that plays
-    // a procedural fireball flipbook over the life of the flash.
-    this.flashFrames = createMuzzleFireballFrames(7, 6, 128);
+    // one of several procedural fireball flipbooks over the life of the flash.
+    this.flashFrames = [];
+    for (let i = 0; i < MUZZLE_VARIANTS; i++) this.flashFrames.push(createMuzzleFireballFrames(7 + i * 101, MUZZLE_FRAMES, 128));
     const coneGeometry = new THREE.BufferGeometry();
     coneGeometry.setAttribute('position', new THREE.BufferAttribute(this.flashConePositions, 3).setUsage(THREE.DynamicDrawUsage));
     coneGeometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2));
     coneGeometry.setIndex([0, 1, 2, 0, 2, 3]);
     this.flashConeMaterial = new THREE.MeshBasicMaterial({
-      map: this.flashFrames[0],
+      map: this.flashFrames[0][0],
       color: new THREE.Color(1.58, 1.3, 0.98),
       transparent: true,
       depthWrite: false,
@@ -535,34 +544,8 @@ export class Ballistics {
       this.impactLights.push({ light, time: 0, maxTime: 0.1, peak: 0 });
     }
 
-    // --- Brass casings (rigid-body field) ----------------------------------------
-    const profile: THREE.Vector2[] = [
-      new THREE.Vector2(0.0, -0.0096),
-      new THREE.Vector2(0.0049, -0.0096),
-      new THREE.Vector2(0.0049, -0.0089),
-      new THREE.Vector2(0.00415, -0.0086),
-      new THREE.Vector2(0.00415, -0.0078),
-      new THREE.Vector2(0.00455, -0.0074),
-      new THREE.Vector2(0.0047, 0.0058),
-      new THREE.Vector2(0.00415, 0.0069),
-      new THREE.Vector2(0.00415, 0.0092),
-      new THREE.Vector2(0.00385, 0.0096),
-      new THREE.Vector2(0.0, 0.0096),
-    ];
-    this.shellGeometry = new THREE.LatheGeometry(profile, 12);
-    const brass = createBrassCasingTextures();
-    this.shellMaterial = new THREE.MeshStandardMaterial({
-      map: brass.map,
-      roughnessMap: brass.roughnessMap,
-      // Below white, or the muzzle flash turns every case into a glowing ember.
-      color: 0x8c8c8c,
-      roughness: 1.0,
-      metalness: 1.0,
-      envMap: options.environment ?? null,
-      envMapIntensity: 1.2,
-      side: THREE.DoubleSide,
-    });
-    this.casings = new CasingField(this.scene, this.shellGeometry, this.shellMaterial, this.physics, this.audio);
+    // --- Brass casings (per-calibre rigid-body field) ----------------------------
+    this.casings = new CasingField(this.scene, options.environment ?? null, this.physics, this.audio);
   }
 
   /**
@@ -706,15 +689,22 @@ export class Ballistics {
   }
 
   /** Eject a spent casing from the slide's ejection port. */
-  ejectCasing(position: THREE.Vector3, rightDir: THREE.Vector3, forwardDir: THREE.Vector3, power = 1): void {
-    this.casings.eject(position, rightDir, forwardDir, power);
+  ejectCasing(
+    position: THREE.Vector3,
+    rightDir: THREE.Vector3,
+    forwardDir: THREE.Vector3,
+    power = 1,
+    kind: CasingKind = '9mm',
+    inherited?: THREE.Vector3,
+  ): void {
+    this.casings.eject(position, rightDir, forwardDir, power, kind, inherited);
     // Thin wisp of propellant smoke trailing the case out of the port.
     this.tmpVecA.copy(UP).addScaledVector(rightDir, 0.38).normalize();
     this.spawnSmoke(position, this.tmpVecA, 1, 0x8f8e88, 0.22, 0.46, 0.9);
   }
 
   private spawnMuzzleFlash(muzzleWorld: THREE.Vector3, direction: THREE.Vector3, flash: number): void {
-    const dir = direction.clone();
+    const dir = this.flashDir.copy(direction).normalize();
     if (flash < 0.2) {
       this.spawnMuzzleSmoke(muzzleWorld, dir);
       return;
@@ -723,13 +713,19 @@ export class Ballistics {
     this.flashScale = scale;
     this.flashGroup.position.copy(muzzleWorld).addScaledVector(dir, 0.02);
     this.flashGroup.visible = true;
-    this.flashTime = this.flashDuration * (0.9 + Math.random() * 0.22);
-    // The light is pushed ~0.35 m down-range so it illuminates the room without
-    // over-exposing the pistol and glove that sit centimetres from the muzzle.
+    this.flashTime = this.flashDuration * (0.9 + Math.random() * 0.2);
+    // The light sits down-range so it lights the room without over-exposing
+    // the pistol and glove that sit centimetres from the muzzle.
     this.flashPeak = 34 * scale;
     this.flashFrame = -1;
 
-    // Soft white-hot core + warm halo at the muzzle (first ~50 ms).
+    // Never repeat the same fireball sheet twice in a row.
+    let variant = Math.floor(Math.random() * this.flashFrames.length);
+    if (variant === this.flashVariant) variant = (variant + 1) % this.flashFrames.length;
+    this.flashVariant = variant;
+    this.flashConeMaterial.map = this.flashFrames[variant][0];
+
+    // Soft white-hot core + warm halo at the muzzle (first ~2 frames).
     const roll = Math.random() * Math.PI * 2;
     this.flashHalo.scale.set(0.15 * scale, 0.15 * scale, 1);
     this.flashHalo.material.rotation = roll;
@@ -738,17 +734,18 @@ export class Ballistics {
     this.flashCore.material.opacity = 1;
 
     // Fireball plume: quad billboarded around the bore axis (local +X = bore,
-    // local +Z toward camera), rolled a little for variety, playing the
+    // local +Z toward camera), rolled randomly for variety, playing the
     // procedural fireball flipbook as the flash decays.
-    const toCam = this.camera.getWorldPosition(new THREE.Vector3()).sub(muzzleWorld).normalize();
-    const xAxis = dir.clone().addScaledVector(toCam, -dir.dot(toCam));
+    const toCam = this.flashToCam.copy(this.camera.getWorldPosition(this.tmpCamPos)).sub(muzzleWorld).normalize();
+    const xAxis = this.flashXAxis.copy(dir).addScaledVector(toCam, -dir.dot(toCam));
     if (xAxis.lengthSq() < 1e-6) xAxis.copy(dir);
     xAxis.normalize();
-    const yAxis = new THREE.Vector3().crossVectors(toCam, xAxis).normalize();
+    const yAxis = this.flashYAxis.crossVectors(toCam, xAxis).normalize();
     this.tmpMatrix.makeBasis(xAxis, yAxis, toCam);
-    const coneQuat = new THREE.Quaternion().setFromRotationMatrix(this.tmpMatrix);
-    coneQuat.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), (Math.random() - 0.5) * 2.2));
-    this.flashCone.quaternion.copy(coneQuat);
+    this.flashConeQuat.setFromRotationMatrix(this.tmpMatrix);
+    this.flashRollQuat.setFromAxisAngle(this.flashBore, (Math.random() - 0.5) * 2.4);
+    this.flashConeQuat.multiply(this.flashRollQuat);
+    this.flashCone.quaternion.copy(this.flashConeQuat);
     this.flashCone.position.copy(muzzleWorld).addScaledVector(dir, 0.004);
     this.flashPlumeLen = 0.17 * scale + Math.random() * 0.05 * scale;
     this.flashPlumeWidth = 0.085 * scale + Math.random() * 0.025 * scale;
@@ -775,7 +772,7 @@ export class Ballistics {
 
   /** Hot fast puff plus a slower rising cloud. */
   private spawnMuzzleSmoke(muzzleWorld: THREE.Vector3, dir: THREE.Vector3): void {
-    const smokeDir = dir.clone().multiplyScalar(0.95).addScaledVector(UP, 0.22).normalize();
+    const smokeDir = this.flashSmokeDir.copy(dir).multiplyScalar(0.95).addScaledVector(UP, 0.22).normalize();
     this.spawnSmoke(muzzleWorld, smokeDir, 1, 0x8b8a84, 0.2, 0.5, 1.3);
     smokeDir.copy(dir).multiplyScalar(0.4).addScaledVector(UP, 0.55).normalize();
     this.spawnSmoke(muzzleWorld, smokeDir, 1, 0x77766f, 0.14, 0.85, 1.7);
@@ -1264,7 +1261,7 @@ export class Ballistics {
         // Light: sharp initial flash then a short hot afterburn.
         this.flashLight.intensity = this.flashPeak * Math.pow(k, 1.35) * (0.55 + 0.45 * flicker);
 
-        // Soft muzzle burst (core + halo) dies within the first ~55 ms.
+        // Soft muzzle burst (core + halo) dies within the first 2 frames.
         const burst = THREE.MathUtils.clamp(this.flashTime / this.flashBurstTime, 0, 1);
         const burstEnv = burst * burst;
         this.flashHalo.material.opacity = 0.62 * burstEnv;
@@ -1274,11 +1271,12 @@ export class Ballistics {
         const coreScale = 0.072 * this.flashScale * (0.9 + age * 0.35);
         this.flashCore.scale.set(coreScale, coreScale, 1);
 
-        // Fireball plume: play the procedural flipbook as it expands/cools.
-        const frame = Math.min(this.flashFrames.length - 1, Math.floor(age * this.flashFrames.length));
+        // Fireball plume: play the chosen flipbook as it expands/cools.
+        const frames = this.flashFrames[this.flashVariant];
+        const frame = Math.min(frames.length - 1, Math.floor(age * frames.length));
         if (frame !== this.flashFrame) {
           this.flashFrame = frame;
-          this.flashConeMaterial.map = this.flashFrames[frame];
+          this.flashConeMaterial.map = frames[frame];
         }
         const len = this.flashPlumeLen * (0.7 + 0.75 * age);
         const width = this.flashPlumeWidth * (0.72 + 0.62 * age);
@@ -1436,10 +1434,7 @@ export class Ballistics {
 
   dispose(): void {
     this.tracerTexture.dispose();
-    this.shellGeometry.dispose();
-    this.shellMaterial.map?.dispose();
-    this.shellMaterial.roughnessMap?.dispose();
-    this.shellMaterial.dispose();
+    this.casings.dispose();
     this.decalGeometry.dispose();
     for (const surface of Object.keys(this.decalAssets) as ImpactSurface[]) {
       for (const asset of this.decalAssets[surface]) {
@@ -1453,7 +1448,7 @@ export class Ballistics {
     this.debrisGeometry.dispose();
     this.debrisMaterial.dispose();
     this.flashCone.geometry.dispose();
-    for (const tex of this.flashFrames) tex.dispose();
+    for (const variant of this.flashFrames) for (const tex of variant) tex.dispose();
     this.flashConeMaterial.dispose();
     this.flashHalo.material.map?.dispose();
     this.flashHalo.material.dispose();

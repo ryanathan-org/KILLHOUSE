@@ -12,6 +12,7 @@ const BLOCKED_KEYS = new Set([
   'KeyE',
   'KeyR',
   'KeyF',
+  'KeyT',
   'KeyH',
   'KeyX',
   'ShiftLeft',

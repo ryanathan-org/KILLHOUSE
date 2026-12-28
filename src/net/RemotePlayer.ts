@@ -58,6 +58,9 @@ export class RemotePlayer {
   private readonly butt = new THREE.Vector3();
   private readonly spare = new THREE.Vector3();
   private kick = 0;
+  /** Hands in the air, and hands cuffed behind the back, 0..1. */
+  private raised = 0;
+  private cuffs = 0;
   private lean = 0;
   /** Where the legs face, off the body, and the yaw the feet stand at. */
   private legYaw = 0;
@@ -148,6 +151,8 @@ export class RemotePlayer {
     this.sprint = ease(this.sprint, flags & FLAG.sprint ? 1 : 0, 9);
     this.reload = ease(this.reload, flags & FLAG.reload ? 1 : 0, 9);
     this.kick = ease(this.kick, 0, 18);
+    this.raised = ease(this.raised, flags & FLAG.hands ? 1 : 0, 7);
+    this.cuffs = ease(this.cuffs, flags & FLAG.cuffed ? 1 : 0, 6);
     this.down = alive ? 0 : Math.min(1, this.down + dt / 0.85);
     this.ease = ease(this.ease, this.calm && alive ? 1 : 0, this.calm ? 3 : 9);
     this.look2 = ease(this.look2, this.glance, 3.5);
@@ -297,8 +302,9 @@ export class RemotePlayer {
     // Open hands cannot curl, so the fingers cross under the guard and up its far side.
     this.hand(reach.armL, gun!.support, long ? 0.05 : 0.02, long ? -0.012 : -0.02, long ? 0.06 : 0.085, 0.45, long ? CRADLE : LEFT_FINGERS);
     this.refill(reload);
-    if (down) this.letGo(dt, yaw);
+    if (down || this.state.flags & (FLAG.hands | FLAG.cuffed)) this.letGo(dt, yaw);
     else this.dropFor = -1;
+    if (this.raised > 0.01 || this.cuffs > 0.01) this.surrender();
     body.reachOut();
   }
 
@@ -320,6 +326,22 @@ export class RemotePlayer {
     well.lerp(this.tmp, belt);
     armL.at.lerp(well, off * Math.min(1, reload * 1.5));
     armL.point!.lerp(this.up.set(-0.35, 0.2 - 1.1 * belt, 0.6), off).normalize();
+  }
+
+  /** Empty hands: up beside the head, or together at the small of the back. */
+  private surrender(): void {
+    const { reach } = this.body.pose;
+    const limp = 1 - THREE.MathUtils.smoothstep(this.down, 0.05, 0.5);
+    for (const [arm, s] of [[reach.armL, 1], [reach.armR, -1]] as const) {
+      const up = this.raised * limp;
+      arm.at.lerp(this.body.posed('head', this.tmp).add(this.up.set(s * 0.27, 0.07, 0.08)), up);
+      arm.bend.lerp(this.tmp.set(s, -0.5, 0.1), up);
+      arm.point!.lerp(this.tmp.set(s * 0.08, 1, 0.05), up).normalize();
+      const back = this.cuffs * limp;
+      arm.at.lerp(this.body.posed('hips', this.tmp).add(this.up.set(s * 0.045, 0.03, -0.18)), back);
+      arm.bend.lerp(this.tmp.set(s * 0.8, 0.1, -1), back);
+      arm.point!.lerp(this.tmp.set(-s * 0.25, -1, 0), back).normalize();
+    }
   }
 
   /** Dead hands: the gun drops to the floor beside them and the arms go where they fall. */

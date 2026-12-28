@@ -25,6 +25,8 @@ export const PLAYER_RADIUS = 0.28;
 export const EYE_HEIGHT = 1.6;
 /** Someone silent this long has gone. Hidden tabs still ping about once a minute. */
 export const SILENCE_MS = 150_000;
+/** A dropped connection keeps its place this long, and the game tries to get it back. */
+export const AWAY_MS = 40_000;
 export const CODE_PATTERN = /^[A-Z]{4}$/;
 export const NAME_MAX = 14;
 /** The deploy computer in the training room (x, z) and how close you must be. */
@@ -68,9 +70,13 @@ export interface PlayerState {
 export const EAST = 120;
 /** Health after a partner helps you up, and how close they must be. */
 export const REVIVE_HP = 50;
+/** Hitting someone with the gun itself. */
+export const MELEE_DAMAGE = 60;
+export const MELEE_RANGE = 1.9;
+export const MELEE_MS = 700;
 export const REVIVE_RANGE = 1.7;
 export const MAX_LEAN = 0.4;
-export const FLAG = { sprint: 1, aim: 2, reload: 4, light: 8, protected: 16 } as const;
+export const FLAG = { sprint: 1, aim: 2, reload: 4, light: 8, protected: 16, crouch: 32, hands: 64, cuffed: 128 } as const;
 
 /** Free for all, one against one in rounds (a kill ends the round and both start again), or the campaign together. */
 export type Mode = 'free' | 'duel' | 'career';
@@ -93,9 +99,11 @@ export type CrewMessage =
   | { k: 'shot'; g: number; o: Vec3; d: Vec3[] }
   | { k: 'say'; g: number; line: string }
   | { k: 'down'; g: number; by: number; head: boolean; from: [number, number] }
-  | { k: 'fail' }
-  | { k: 'hit'; g: number; part: HitPart; gun: GunId }
+  | { k: 'fail'; why?: string }
+  | { k: 'hit'; g: number; part: HitPart; gun: GunId; melee?: boolean }
   | { k: 'used'; step: number }
+  /** Told the prisoner to wait, or to come along again. */
+  | { k: 'order' }
   | { k: 'aid'; i: number };
 
 /** Everyone trains together until someone deploys the room from the computer. */
@@ -104,11 +112,15 @@ export type MatchPhase = 'training' | 'count' | 'play' | 'over';
 /** Browser to server. */
 export type ClientMessage =
   /** `rules` only count from whoever opens the room. */
-  | { t: 'hello'; name: string; skin: Skin; gun: GunId; rules?: Rules }
+  | { t: 'hello'; name: string; skin: Skin; gun: GunId; rules?: Rules; key?: string }
+  /** Leaving on purpose: the place need not be kept. */
+  | { t: 'bye' }
   /** Movement, TICK_RATE per second. */
   | { t: 'move'; p: Vec3; yaw: number; pitch: number; lean: number; flags: number; gun: GunId }
   /** One shot: eye position, one unit direction per pellet, and the server time the shooter was seeing. */
   | { t: 'shot'; o: Vec3; d: Vec3[]; at: number; gun: GunId }
+  /** Swung the gun at whoever is right in front. */
+  | { t: 'melee' }
   /** A lamp or prop this player broke. */
   | { t: 'break'; id: number }
   /** Put the props back (training only). */
@@ -174,19 +186,20 @@ export function rayBox(o: Vec3, d: Vec3, min: Vec3, max: Vec3, far: number): num
 }
 
 /** Nearest body part a unit ray hits on a player with feet at `p`, leaning `lean` metres (x, z) at the head. */
-export function rayPlayer(o: Vec3, d: Vec3, p: Vec3, far: number, [lx, lz]: readonly [number, number] = [0, 0]): { part: HitPart; distance: number } | null {
+export function rayPlayer(o: Vec3, d: Vec3, p: Vec3, far: number, [lx, lz]: readonly [number, number] = [0, 0], crouch = 0): { part: HitPart; distance: number } | null {
   let best: { part: HitPart; distance: number } | null = null;
   const take = (part: HitPart, distance: number | null): void => {
     if (distance !== null && distance >= 0 && distance <= (best?.distance ?? far)) best = { part, distance };
   };
   const cx = p[0] + lx - o[0];
-  const cy = p[1] + 1.6 - o[1];
+  const cy = p[1] + 1.6 - 0.5 * crouch - o[1];
   const cz = p[2] + lz - o[2];
   const along = cx * d[0] + cy * d[1] + cz * d[2];
   const off = cx * cx + cy * cy + cz * cz - along * along;
   if (along > 0 && off < 0.14 * 0.14) take('head', Math.max(0, along - Math.sqrt(0.14 * 0.14 - off)));
   const [tx, tz] = [p[0] + lx * 0.55, p[2] + lz * 0.55];
-  take('torso', rayBox(o, d, [tx - 0.24, p[1] + 0.85, tz - 0.24], [tx + 0.24, p[1] + 1.46, tz + 0.24], far));
-  take('legs', rayBox(o, d, [p[0] - 0.2, p[1], p[2] - 0.2], [p[0] + 0.2, p[1] + 0.85, p[2] + 0.2], far));
+  const hip = 0.85 - 0.42 * crouch;
+  take('torso', rayBox(o, d, [tx - 0.24, p[1] + hip, tz - 0.24], [tx + 0.24, p[1] + 1.46 - 0.5 * crouch, tz + 0.24], far));
+  take('legs', rayBox(o, d, [p[0] - 0.2, p[1], p[2] - 0.2], [p[0] + 0.2, p[1] + hip, p[2] + 0.2], far));
   return best;
 }

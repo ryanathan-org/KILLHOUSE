@@ -91,6 +91,9 @@ export class BodycamRig {
   private breathPitch = 0;
   private breathYaw = 0;
   private breathRoll = 0;
+  /** 0 calm to 1 badly hurt: heavier breathing, less steady hands. */
+  strain = 0;
+  private tip = 0;
   private shakeX = 0;
   private shakeY = 0;
   private shakeRoll = 0;
@@ -240,7 +243,7 @@ export class BodycamRig {
     // --- Organic breathing sway + decaying recoil trauma shake ---------------
     const aimSteady = MathUtils.clamp(this.adsBlend, 0, 1);
     const glass = 1 + (this.adsZoom - 1) * 0.3 * aimSteady;
-    const breathAmp = ((1 - 0.55 * aimSteady) / glass) * (1 - 0.35 * Math.min(1, Math.max(0, this.sprintBlend)));
+    const breathAmp = ((1 - 0.55 * aimSteady) / glass) * (1 - 0.35 * Math.min(1, Math.max(0, this.sprintBlend))) * (1 + 2.4 * this.strain);
     const bt = this.elapsed;
     this.breathPitch = (Math.sin(bt * 1.15) * 0.0026 + Math.sin(bt * 2.3 + 0.7) * 0.0009) * breathAmp;
     this.breathYaw = (Math.sin(bt * 0.63 + 1.1) * 0.0019 + Math.sin(bt * 1.71) * 0.0007) * breathAmp;
@@ -312,6 +315,9 @@ export class BodycamRig {
     const bobPitch = (Math.sin(phase * 2 + 0.35) * 0.0042 + Math.sin(this.elapsed * 1.05) * 0.0012) * amp;
     const bobYaw = Math.sin(phase) * 0.0048 * amp * sprintAmp;
 
+    // Sliding and climbing tip the chest camera over.
+    this.tip += ((physics.sliding ? 0.09 : physics.climbing ? -0.07 : 0) - this.tip) * (1 - Math.exp(-9 * stepDt));
+
     // Strafe roll: subtle bank into lateral acceleration.
     const localStrafe = physics.velocity.x * Math.cos(this.viewYaw) - physics.velocity.z * Math.sin(this.viewYaw);
     const strafeRoll = MathUtils.clamp(localStrafe / physics.walkSpeed, -1.2, 1.2) * 0.012;
@@ -338,7 +344,9 @@ export class BodycamRig {
       bobY +
       this.swayY.value +
       this.shakeX * 0.36 +
-      this.breathPitch * 0.9;
+      this.breathPitch * 0.9 +
+      physics.lift -
+      0.44 * physics.crouch;
     this.tmpPosition.set(
       worldChestX + rightX * lateral,
       Math.max(0.55, y),
@@ -352,6 +360,7 @@ export class BodycamRig {
     const rotationY = this.viewYaw + this.recoilYaw.value + bobYaw + this.breathYaw + this.shakeY;
     const rotationZ =
       -this.lean * 0.215 +
+      this.tip +
       this.recoilRoll.value +
       bobRoll +
       strafeRoll +

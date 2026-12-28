@@ -5,7 +5,7 @@ import type { Physics } from '../core/Physics';
 import { GUNS } from '../guns/catalog';
 import type { GunId } from '../guns/catalog';
 import { finishMission, saveCareer, type Career } from '../net/career';
-import { GUN_DAMAGE, PART_SCALE, rayPlayer, REVIVE_RANGE, type CrewMessage, type HitPart, type Vec3 } from '../net/shared';
+import { GUN_DAMAGE, PART_SCALE, MELEE_DAMAGE, MELEE_RANGE, rayPlayer, REVIVE_RANGE, type CrewMessage, type HitPart, type Vec3 } from '../net/shared';
 import type { NetHud } from '../ui/NetHud';
 import type { Ballistics } from '../weapon/Ballistics';
 import type { PistolAsset } from '../weapon/ProceduralPistol';
@@ -39,6 +39,8 @@ export interface CampaignParts {
   hud: NetHud;
   career: Career;
   guard: () => Body;
+  /** Someone in ordinary clothes. */
+  civilian: () => Body;
   pistol: PistolAsset;
 }
 
@@ -82,6 +84,9 @@ export class Campaign {
   hp = 100;
   readonly nav: Nav;
   readonly guards: Guard[];
+  /** Stands in the first guard's place on missions with a man to arrest. */
+  readonly wanted: Guard;
+  private readonly first: Guard;
 
   private crew: Crew | null = null;
   private mates: Mate[] = [];
@@ -102,6 +107,10 @@ export class Campaign {
   private overAt = 0;
   private spokeAt = 0;
   private quietFor = 0;
+  /** The wanted man has been seen, so we know where he is. */
+  private spotted = false;
+  /** Told the prisoner something; the key must be let go before the next word. */
+  private told = false;
   private readonly marker: THREE.Sprite;
   private readonly laptop: THREE.Group;
   private readonly trackers: THREE.Mesh[];
@@ -134,6 +143,14 @@ export class Campaign {
       g.draw(0, 0, on.camera.position, false);
       return g;
     });
+
+    this.first = this.guards[0];
+    this.wanted = new Guard(FIRST_ID, on.civilian(), on.pistol, glow);
+    scene.add(this.wanted.body.root);
+    ballistics.addSolid(this.wanted.body.root);
+    this.wanted.place({ x: 0, z: 0, yaw: 0, gun: 'g17' });
+    this.wanted.active = false;
+    this.wanted.draw(0, 0, on.camera.position, false);
 
     this.marker = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, color: 0xffb347, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
     this.marker.raycast = () => undefined;
@@ -179,7 +196,7 @@ export class Campaign {
 
     this.world = {
       nav: this.nav, guards: this.guards, now: 0, error: 1,
-      me: { id: 0, x: 0, z: 0, headX: 0, headZ: 0, speed: 0, alive: true, lit: false },
+      me: { id: 0, x: 0, z: 0, headX: 0, headZ: 0, speed: 0, alive: true, lit: false, crouch: 0 },
       token: (g) => {
         const busy = this.guards.filter((o) => o !== g && o.alive && this.world.now - o.shootingAt < 1000);
         return busy.length < this.mission.shooters + this.mates.length;
@@ -228,13 +245,15 @@ export class Campaign {
 
   /** How far down after being shot, 0..1. */
   get fallen(): number {
-    return !this.alive ? Math.min(1, (performance.now() - this.diedAt) / 450) : 0;
+    return !this.alive && this.hp <= 0 ? Math.min(1, (performance.now() - this.diedAt) / 450) : 0;
   }
 
   get prompt(): string | null {
     const o = this.mission.objectives[this.step];
     if (this.phase === 'play' && this.helping) return this.hold > 0 ? `Helping ${this.helping.name} ${Math.round((this.hold / REVIVE_SECONDS) * 100)}%` : `Hold: Help ${this.helping.name} up`;
-    if (this.phase !== 'play' || !this.near || o?.kind !== 'use') return null;
+    if (this.phase !== 'play') return null;
+    if (this.prisonerNear) return this.told ? null : `Hold: Tell him to ${this.guards[0].waiting ? 'come along' : 'wait here'}`;
+    if (!this.near || (o?.kind !== 'use' && o?.kind !== 'arrest')) return null;
     return this.hold > 0 ? `${o.verb} ${Math.round((this.hold / o.seconds) * 100)}%` : `Hold: ${o.verb}`;
   }
 
@@ -255,6 +274,10 @@ export class Campaign {
     this.seconds = from?.seconds ?? 0;
     this.kills = from?.kills ?? 0;
     this.headshots = from?.headshots ?? 0;
+    this.spotted = this.told = false;
+    this.first.active = this.wanted.active = false;
+    this.first.body.root.visible = this.wanted.body.root.visible = false;
+    this.guards[0] = mission.guards[0].wanted ? this.wanted : this.first;
     // In a room the server has already put us at the gate.
     if (!crew) {
       const [x, z, yaw] = mission.start;
@@ -268,6 +291,11 @@ export class Campaign {
       if (!mission.guards[i] || this.guest || from?.dead[i]) g.active = false;
       else if (from) g.active = (mission.guards[i].after ?? 0) <= from.step;
     });
+    if (from && mission.objectives.slice(0, from.step).some((o) => o.kind === 'arrest')) {
+      const at = this.nav.around(from.at, 0.7, 1.6) ?? from.at;
+      [this.wanted.x, this.wanted.z] = [at.x, at.z];
+      this.wanted.arrest(0);
+    }
     this.world.error = mission.error;
     mission.aid.forEach(([ax, az], i) => this.aid[i].position.set(ax + EAST, 0, az));
     this.aid.forEach((a, i) => (a.userData.out = i >= mission.aid.length || !!from?.aid[i]));
@@ -299,6 +327,7 @@ export class Campaign {
   stop(): void {
     if (!this.active) return;
     this.phase = 'off';
+    this.on.rig.strain = 0;
     this.crew = null;
     this.mates = [];
     for (const g of this.guards) {
@@ -325,15 +354,41 @@ export class Campaign {
     else this.wound(slot, part, weapon.gunId, this.crew?.me ?? 0, physics.position);
   }
 
+  /** Swing the gun at a guard right in front. */
+  melee(): boolean {
+    const { physics: { position: p }, rig, camera, hud, audio, weapon } = this.on;
+    const fx = -Math.sin(rig.viewYaw);
+    const fz = -Math.cos(rig.viewYaw);
+    const slot = this.phase !== 'play' ? -1 : this.guards.findIndex((g) => {
+      const [dx, dz] = [g.x - p.x, g.z - p.z];
+      const far = Math.hypot(dx, dz);
+      return g.alive && !g.hands && !g.cuffed && far < MELEE_RANGE && (dx * fx + dz * fz) / Math.max(far, 0.01) > 0.7 && this.nav.sees(p.x, 1.2, p.z, g.x, 1.2, g.z);
+    });
+    if (slot < 0) return false;
+    hud.hit(false, false);
+    audio.impact('rubber', camera.position);
+    if (this.guest) this.crew!.send({ k: 'hit', g: slot, part: 'torso', gun: weapon.gunId, melee: true });
+    else this.wound(slot, 'torso', weapon.gunId, this.crew?.me ?? 0, p, true);
+    return true;
+  }
+
   /** Host: someone's bullet does its damage. */
-  private wound(slot: number, part: HitPart, gun: GunId, by: number, from: Spot): void {
+  private wound(slot: number, part: HitPart, gun: GunId, by: number, from: Spot, melee = false): void {
     const g = this.guards[slot];
     if (!g?.alive) return;
     g.target = by;
-    if (!g.hurt(part, GUN_DAMAGE[gun] * GUARD_SCALE[part], from, this.world)) return;
+    // Someone who never saw it coming goes down at once, and quietly.
+    const quiet = melee && !g.alert;
+    if (!g.hurt(part, quiet ? 999 : melee ? MELEE_DAMAGE : GUN_DAMAGE[gun] * GUARD_SCALE[part], from, this.world)) return;
     const head = part === 'head';
-    this.dropped(by, head);
     this.crew?.send({ k: 'down', g: slot, by, head, from: [from.x, from.z] });
+    if (g.spec.wanted) {
+      const why = `${g.spec.wanted.name} is dead. The warrant wanted him alive.`;
+      this.crew?.send({ k: 'fail', why });
+      this.fail(why);
+      return;
+    }
+    this.dropped(by, head);
     for (const o of this.guards) if (o.alive && Math.hypot(o.x - g.x, o.z - g.z) < 9 && this.nav.sees(o.x, 1.5, o.z, g.x, 1, g.z)) {
       o.rouse(from, this.world, 0.5);
       this.world.say(o, 'Man down!');
@@ -375,13 +430,14 @@ export class Campaign {
     if (this.crew.host) {
       const mate = this.mates.find((q) => q.id === from);
       if (!mate) return;
-      if (m.k === 'hit' && m.gun in GUN_DAMAGE && m.part in GUARD_SCALE) this.wound(m.g, m.part, m.gun, from, mate);
-      else if (m.k === 'used' && m.step === this.step && this.mission.objectives[this.step]?.kind === 'use') this.advance();
+      if (m.k === 'hit' && m.gun in GUN_DAMAGE && m.part in GUARD_SCALE) this.wound(m.g, m.part, m.gun, from, mate, m.melee === true);
+      else if (m.k === 'used' && m.step === this.step && (this.mission.objectives[this.step]?.kind === 'use' || this.wanted.hands)) this.advance(from);
+      else if (m.k === 'order') this.order(from);
       else if (m.k === 'aid' && this.aid[m.i]) this.aid[m.i].userData.out = true;
       return;
     }
     if (m.k === 'fail') {
-      this.fail('Everyone is down');
+      this.fail(typeof m.why === 'string' ? m.why.slice(0, 90) : 'Everyone is down');
       return;
     }
     if (m.k === 'state') {
@@ -401,8 +457,13 @@ export class Campaign {
       g.hp = 0;
       g.body.take({ ...g.body.state, alive: false, hp: 0 }, this.world.now);
       g.body.fall(...m.from);
-      this.dropped(m.by, m.head);
+      if (!g.spec.wanted) this.dropped(m.by, m.head);
     }
+  }
+
+  /** Our connection was gone for a moment: tell the room how we are. */
+  resync(): void {
+    this.crew?.vitals(this.hp);
   }
 
   /** A partner helped us up. */
@@ -442,7 +503,7 @@ export class Campaign {
   /** The player a guard deals with: the one he sees, else whoever is near, now and then another. */
   private personFor(g: Guard, everyone: Person[]): Person {
     const now = everyone.find((m) => m.id === g.target && m.alive);
-    if (now && (g.sees || Math.random() < 0.9)) return now;
+    if (now && (g.cuffed || g.sees || Math.random() < 0.9)) return now;
     let best = everyone[0];
     let score = Infinity;
     for (const m of everyone) {
@@ -464,7 +525,7 @@ export class Campaign {
     directions.forEach((d, i) => {
       ballistics.fire(origin, d, muzzle, 0, i === 0 && body.root.visible ? body.stats.flash : -1, g.id);
       if (this.phase !== 'play') return;
-      const hit = rayPlayer(origin.toArray() as Vec3, d.toArray() as Vec3, physics.position.toArray() as Vec3, 45, [Math.cos(yaw) * lean, -Math.sin(yaw) * lean]);
+      const hit = rayPlayer(origin.toArray() as Vec3, d.toArray() as Vec3, physics.position.toArray() as Vec3, 45, [Math.cos(yaw) * lean, -Math.sin(yaw) * lean], physics.crouch);
       if (hit && !ballistics.blocked(origin, this.tmp.copy(origin).addScaledVector(d, hit.distance))) damage += GUN_DAMAGE[spec.gun] * this.mission.damage * MY_SCALE[hit.part];
     });
     audio.shot(spec.gun, body.stats.loudness, origin, ballistics.blocked(camera.position, origin));
@@ -473,7 +534,7 @@ export class Campaign {
     this.taken += damage;
     this.crew?.vitals(this.hp);
     // Shaken, not back to nothing.
-    this.hold *= 0.5;
+    this.hold = Math.max(0, this.hold - 0.4);
     hud.hurt(Math.atan2(g.x - physics.position.x, -(g.z - physics.position.z)) + rig.getAimYaw(), this.hp);
     rig.addPositionJolt(0.03 * Math.sign(Math.random() - 0.5), -0.02);
     audio.impact('rubber', camera.position);
@@ -495,9 +556,10 @@ export class Campaign {
   private say(g: Guard, line: string): void {
     const { physics, hud } = this.on;
     const { now } = this.world;
-    if (now - this.spokeAt < 1300 || Math.hypot(g.x - physics.position.x, g.z - physics.position.z) > 20) return;
+    // Someone giving up is always heard.
+    if ((now - this.spokeAt < 1300 && !g.hands) || Math.hypot(g.x - physics.position.x, g.z - physics.position.z) > 20) return;
     this.spokeAt = now;
-    hud.feed(['Guard', `  ${line}`]);
+    hud.feed([g.spec.wanted?.name ?? 'Guard', `  ${line}`]);
   }
 
   // --- Every frame ---------------------------------------------------------
@@ -510,9 +572,10 @@ export class Campaign {
     world.now += dt * 1000;
     const lean = rig.leanOffsetApplied;
     this.meet();
+    rig.strain = this.alive ? Math.max(0, 1 - this.hp / 60) : 0;
     const self: Person = {
       id: this.crew?.me ?? 0, x: p.x, z: p.z, headX: p.x + Math.cos(rig.viewYaw) * lean, headZ: p.z - Math.sin(rig.viewYaw) * lean, speed: physics.groundSpeed,
-      alive: this.phase === 'play', lit: (weapon.hasLight && weapon.flashlightOn) || map.litAt(p.x, p.z),
+      alive: this.phase === 'play', crouch: physics.crouch, lit: (weapon.hasLight && weapon.flashlightOn) || map.litAt(p.x, p.z),
     };
     const everyone: Person[] = [self, ...this.mates];
     const { props } = map.breakables;
@@ -523,11 +586,11 @@ export class Campaign {
     const fighting = this.phase === 'play' || this.phase === 'down';
     if (fighting && !this.guest) {
       this.seconds += dt;
-      if (physics.justStepped) this.footfall(p, physics.sprinting);
+      if (physics.justStepped) this.footfall(p, physics.sprinting, physics.crouch);
       this.stepsIn -= dt;
       if (this.stepsIn <= 0) {
         this.stepsIn = 0.5;
-        for (const m of this.mates) if (m.alive && m.speed > 0.8) this.footfall(m, m.sprinting);
+        for (const m of this.mates) if (m.alive && m.speed > 0.8) this.footfall(m, m.sprinting, m.crouch);
       }
     }
     for (const g of this.guards) {
@@ -544,6 +607,15 @@ export class Campaign {
         if (g.alive) audio.footstep(map.getFloorSurface(g.x, g.z), run, g.body.root.position, ballistics.blocked(camera.position, this.tmp.set(g.x, 1, g.z)));
       }
     }
+    const suspect = this.guards[0].spec?.wanted && this.guards[0].active ? this.guards[0] : null;
+    if (suspect && !this.spotted && this.phase === 'play') {
+      const [dx, dz] = [suspect.x - p.x, suspect.z - p.z];
+      const far = Math.hypot(dx, dz);
+      if (far < 18 && -(dx * Math.sin(rig.viewYaw) + dz * Math.cos(rig.viewYaw)) > far * 0.75 && this.nav.sees(p.x, 1.6, p.z, suspect.x, 1.4, suspect.z)) {
+        this.spotted = true;
+        if (!suspect.cuffed) hud.banner(`That is ${suspect.spec.wanted!.name}`, 'Take him alive', 2600);
+      }
+    }
     if (fighting) this.progress(dt, using);
     if (this.crew?.host) this.report(dt);
     this.show(zoneMask);
@@ -555,14 +627,16 @@ export class Campaign {
     hud.mission({
       partners,
       top: o?.text ?? 'Mission complete',
-      sub: !o ? clock(this.seconds) : o.kind === 'clear' ? `${left} ${left === 1 ? 'guard' : 'guards'} left` : goal ? `${roomAt(goal.x, goal.z)}, ${Math.round(Math.hypot(goal.x - p.x, goal.z - p.z))} m ${this.bearing(goal)}` : '',
-      hp: this.hp, down: !this.alive, card: this.overAt > 0,
+      sub: !o ? clock(this.seconds) : o.kind === 'clear' ? `${left} ${left === 1 ? 'guard' : 'guards'} left`
+        : o.kind === 'arrest' && suspect?.hands ? 'He has given up: put the cuffs on'
+        : o.kind === 'arrest' && !this.spotted && goal ? `Last seen in the ${roomAt(goal.x, goal.z).toLowerCase()}` : goal ? `${roomAt(goal.x, goal.z)}, ${Math.round(Math.hypot(goal.x - p.x, goal.z - p.z))} m ${this.bearing(goal)}${suspect?.cuffed ? `, ${suspect.waiting ? 'prisoner waiting' : 'prisoner'} ${Math.round(Math.hypot(suspect.x - p.x, suspect.z - p.z))} m ${this.bearing(suspect)}` : ''}` : '',
+      hp: this.hp, down: !this.alive && this.hp <= 0, card: this.overAt > 0,
     });
   }
 
   /** Steps carry a short way, running much further. */
-  private footfall(at: Spot, running: boolean): void {
-    const carry = running ? 9 : 2.6;
+  private footfall(at: Spot, running: boolean, crouch: number): void {
+    const carry = running ? 9 : 2.6 - 1.7 * crouch;
     for (const g of this.guards) if (g.alive && !g.alert && Math.hypot(g.x - at.x, g.z - at.z) < carry) g.hear(at, false, this.world);
   }
 
@@ -578,7 +652,27 @@ export class Campaign {
   private goal(): Spot | null {
     const o = this.mission.objectives[this.step];
     if (o?.kind === 'use') return { x: o.at[0] + EAST, z: o.at[2] };
+    if (o?.kind === 'arrest') {
+      const { spec, x, z } = this.guards[0];
+      return this.spotted || this.guards[0].hands ? { x, z } : { x: spec.x + EAST, z: spec.z };
+    }
     return o?.kind === 'leave' ? { x: this.mission.start[0] + EAST, z: this.mission.start[1] } : null;
+  }
+
+  /** Someone in cuffs beside us, away from the gate. */
+  private get prisonerNear(): boolean {
+    const g = this.guards[0];
+    const { position: p } = this.on.physics;
+    return g.cuffed && g.alive && !this.near && !this.helping && Math.hypot(g.x - p.x, g.z - p.z) < 2.1;
+  }
+
+  /** Tell the prisoner to wait, or to come along with player `by`. */
+  private order(by: number): void {
+    const g = this.guards[0];
+    if (!g.cuffed || !g.alive) return;
+    g.waiting = !g.waiting;
+    g.target = by;
+    this.world.say(g, g.waiting ? 'Fine, I am staying here' : 'I am coming, I am coming');
   }
 
   private bearing(goal: Spot): string {
@@ -592,7 +686,8 @@ export class Campaign {
     const { physics: { position: p }, audio, hud } = this.on;
     const o = this.mission.objectives[this.step];
     const goal = this.goal();
-    this.near = !!goal && Math.hypot(goal.x - p.x, goal.z - p.z) < REACH;
+    this.near = !!goal && Math.hypot(goal.x - p.x, goal.z - p.z) < REACH && (o.kind !== 'arrest' || this.guards[0].hands);
+    if (!using) this.told = false;
     const awake = this.phase === 'play';
     if (awake && this.helping) {
       this.hold = using ? this.hold + dt : 0;
@@ -600,7 +695,15 @@ export class Campaign {
         this.crew!.revive(this.helping.id);
         this.hold = 0;
       }
-    } else if (o.kind === 'use') {
+    } else if (awake && this.prisonerNear) {
+      this.hold = using && !this.told ? this.hold + dt : 0;
+      if (this.hold > 0.35) {
+        this.hold = 0;
+        this.told = true;
+        if (this.guest) this.crew!.send({ k: 'order' });
+        else this.order(this.crew?.me ?? 0);
+      }
+    } else if (o.kind === 'use' || o.kind === 'arrest') {
       // Letting go loses the work slowly, so an interruption does not cost all of it.
       this.hold = awake && using && this.near ? this.hold + dt : this.near ? Math.max(0, this.hold - dt * 0.5) : 0;
     } else this.hold = 0;
@@ -613,16 +716,19 @@ export class Campaign {
       audio.uiClick();
       hud.feed(['First aid', '  +60 health'], 'mine');
     }
-    const used = o.kind === 'use' && !this.helping && this.hold >= o.seconds;
+    const used = (o.kind === 'use' || o.kind === 'arrest') && !this.helping && this.hold >= o.seconds;
     if (this.guest) {
       if (!used) return;
       // The host decides; until its answer comes the bar stays full.
       this.hold = 0;
+      // Still holding the key must not become the first order to him.
+      this.told = true;
       this.crew!.send({ k: 'used', step: this.step });
       return;
     }
     let done = used;
-    if (o.kind === 'leave') done = this.near && awake && this.mates.every((m) => m.alive && Math.hypot(goal!.x - m.x, goal!.z - m.z) < REACH + 1.5);
+    if (o.kind === 'leave') done = this.near && awake && this.mates.every((m) => m.alive && Math.hypot(goal!.x - m.x, goal!.z - m.z) < REACH + 1.5) &&
+      (!this.guards[0].cuffed || Math.hypot(goal!.x - this.guards[0].x, goal!.z - this.guards[0].z) < REACH + 2.5);
     else if (o.kind === 'clear') {
       const left = this.guards.filter((g) => g.alive);
       done = !left.length;
@@ -652,7 +758,7 @@ export class Campaign {
   }
 
   /** The current objective is done. */
-  private advance(): void {
+  private advance(by = this.crew?.me ?? 0): void {
     const { physics: { position: p }, audio, hud } = this.on;
     const o = this.mission.objectives[this.step];
     if (o?.kind === 'use' && o.item === 'tracker') {
@@ -661,6 +767,10 @@ export class Campaign {
         t.userData.set = true;
         t.position.set(o.at[0] + EAST, o.at[1] + 0.02, o.at[2]);
       }
+    }
+    if (o?.kind === 'arrest' && !this.guest) {
+      this.guards[0].arrest(by);
+      this.told = true;
     }
     this.step++;
     this.hold = 0;
@@ -703,7 +813,9 @@ export class Campaign {
     const seen = (o: THREE.Object3D): boolean => (zoneMaskAt(o.position.x, o.position.z) & zoneMask) !== 0;
     const o = this.mission.objectives[this.step];
     if (o?.kind === 'use') this.marker.position.set(o.at[0] + EAST, o.at[1] + 0.12, o.at[2]);
-    this.marker.visible = o?.kind === 'use' && seen(this.marker);
+    const suspect = this.guards[0];
+    if (o?.kind === 'arrest') this.marker.position.set(suspect.x, 1.15, suspect.z);
+    this.marker.visible = (o?.kind === 'use' || (o?.kind === 'arrest' && suspect.hands)) && seen(this.marker);
     this.marker.scale.setScalar(0.32 + 0.06 * Math.sin(this.world.now / 260));
     this.laptop.visible = this.laptop.userData.set === true && seen(this.laptop);
     for (const t of this.trackers) t.visible = t.userData.set === true && seen(t);
